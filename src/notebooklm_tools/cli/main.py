@@ -1632,14 +1632,18 @@ def main(
         logging.getLogger("notebooklm_mcp.api").setLevel(logging.DEBUG)
 
     if version:
-        from notebooklm_tools.cli.utils import check_for_updates
+        from notebooklm_tools.cli.utils import check_for_updates, print_update_available
 
         console.print(f"nlm version {__version__}")
 
         # Check for updates when showing version
         update_available, latest = check_for_updates()
-        if not (update_available and latest):
+        if update_available and latest:
+            print_update_available(latest)
+        elif latest:
             console.print("[dim]You are on the latest version.[/dim]")
+        else:
+            console.print("[dim]Could not check for updates.[/dim]")
         raise typer.Exit()
 
     if ai:

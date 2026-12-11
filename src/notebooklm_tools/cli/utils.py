@@ -13,7 +13,12 @@ from notebooklm_tools import __version__
 from notebooklm_tools.services.auth import AuthManager
 from notebooklm_tools.services.client import NotebookLMClient
 from notebooklm_tools.utils.config import get_config, get_storage_dir
-from notebooklm_tools.utils.versioning import is_newer_version
+from notebooklm_tools.utils.versioning import (
+    fetch_latest_fork_version,
+    fork_upgrade_commands,
+    is_fork_build,
+    is_newer_version,
+)
 
 
 def make_console(**kwargs) -> "Console":
@@ -153,8 +158,14 @@ def _get_cached_version_info() -> dict | None:
         with open(cache_path, encoding="utf-8") as f:
             data = json.load(f)
 
-        # Check if cache is still valid (24 hours = 86400 seconds)
-        if time.time() - data.get("checked_at", 0) < 86400:
+        # Valid for 24 hours (1 hour for a failed check, so an offline or
+        # rate-limited machine does not retry on every command), and only when
+        # it came from the source (PyPI or the fork's tags) this build uses.
+        ttl = 86400 if data.get("latest_version") else _FAILED_CHECK_TTL_SECONDS
+        if (
+            time.time() - data.get("checked_at", 0) < ttl
+            and data.get("source", "pypi") == _update_source()
+        ):
             return data
     except (json.JSONDecodeError, OSError):
         pass
@@ -162,8 +173,11 @@ def _get_cached_version_info() -> dict | None:
     return None
 
 
-def _save_version_cache(latest_version: str) -> None:
-    """Save version info to cache."""
+_FAILED_CHECK_TTL_SECONDS = 3600
+
+
+def _save_version_cache(latest_version: str | None) -> None:
+    """Save version info to cache (None records a failed check)."""
     cache_path = _get_cache_path()
     if cache_path is None:
         return
@@ -173,6 +187,7 @@ def _save_version_cache(latest_version: str) -> None:
                 {
                     "latest_version": latest_version,
                     "checked_at": time.time(),
+                    "source": _update_source(),
                 },
                 f,
             )
@@ -180,8 +195,19 @@ def _save_version_cache(latest_version: str) -> None:
         pass  # Silently ignore cache write failures
 
 
+def _update_source() -> str:
+    """Where updates come from: the fork's git tags for a fork build, else PyPI."""
+    return "fork" if is_fork_build(__version__) else "pypi"
+
+
 def _fetch_latest_version() -> str | None:
-    """Fetch latest version from PyPI with 2 second timeout."""
+    """Fetch the latest version with a 2 second timeout.
+
+    A fork build (``+devilgod9x.N``) checks the fork's git tags: PyPI only has
+    upstream's package, and upgrading to it would replace the fork.
+    """
+    if _update_source() == "fork":
+        return fetch_latest_fork_version(timeout=2)
     try:
         url = "https://pypi.org/pypi/notebooklm-mcp-cli/json"
         req = urllib.request.Request(url, headers={"User-Agent": "notebooklm-mcp-cli"})
@@ -199,20 +225,37 @@ def check_for_updates() -> tuple[bool, str | None]:
         Tuple of (update_available, latest_version).
         Uses cached result if available and fresh.
     """
-    # Check cache first
+    # Check cache first (a cached failure also short-circuits, see TTLs above)
     cached = _get_cached_version_info()
     if cached:
         latest = cached.get("latest_version")
         if latest:
             return is_newer_version(__version__, latest), latest
+        return False, None
 
-    # Fetch from PyPI
+    # Fetch from PyPI, or the fork's git tags for a fork build
     latest = _fetch_latest_version()
+    _save_version_cache(latest)
     if latest:
-        _save_version_cache(latest)
         return is_newer_version(__version__, latest), latest
 
     return False, None
+
+
+def update_command(latest: str) -> str:
+    """Return the command that installs ``latest``: the fork's tag for a fork build."""
+    if _update_source() == "fork":
+        return fork_upgrade_commands(latest)[0]
+    return "uv tool upgrade notebooklm-mcp-cli"
+
+
+def print_update_available(latest: str) -> None:
+    """Print the update notice, with the command on its own unwrapped line for copy-paste."""
+    console.print(
+        f"[dim]🔔 Update available:[/dim] [cyan]{__version__}[/cyan] → [green]{latest}[/green]. "
+        "[dim]To update, run:[/dim]"
+    )
+    console.print(update_command(latest), markup=False, highlight=False, soft_wrap=True)
 
 
 def print_update_notification() -> None:
@@ -226,10 +269,7 @@ def print_update_notification() -> None:
     update_available, latest = check_for_updates()
     if update_available and latest:
         console.print()
-        console.print(
-            f"[dim]🔔 Update available:[/dim] [cyan]{__version__}[/cyan] → [green]{latest}[/green]. "
-            f"[dim]Run[/dim] [bold]uv tool upgrade notebooklm-mcp-cli[/bold] [dim]to update.[/dim]"
-        )
+        print_update_available(latest)
 
 
 def is_tool_on_system(

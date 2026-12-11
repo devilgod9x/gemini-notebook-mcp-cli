@@ -1294,9 +1294,9 @@ Get Gemini Notebook MCP server version and check for updates.
 
 **Expected:**
 - `version`: Current version
-- `latest_version`: Latest PyPI version (or null if offline)
+- `latest_version`: Latest PyPI version, or the fork's newest git tag for a `+devilgod9x.N` build (null if offline)
 - `update_available`: Boolean
-- `update_command`: Upgrade command
+- `update_command`: Upgrade command (for a fork build: `uv tool install --force "git+…@<tag>"`, never an older tag)
 
 ---
 
