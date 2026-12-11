@@ -7,7 +7,12 @@ import urllib.request
 from typing import Any, cast
 
 from notebooklm_tools import __version__
-from notebooklm_tools.utils.versioning import is_newer_version
+from notebooklm_tools.utils.versioning import (
+    fetch_latest_fork_version,
+    fork_upgrade_commands,
+    is_fork_build,
+    is_newer_version,
+)
 
 from ._utils import logged_tool
 
@@ -18,11 +23,16 @@ _version_cache: tuple[float, str | None] | None = None
 
 
 def _fetch_latest_pypi_version() -> str | None:
-    """Fetch the latest version from PyPI.
+    """Fetch the latest version from PyPI (from the fork's git tags for a fork build).
+
+    PyPI only has upstream's package; offering it to a fork build
+    (``+devilgod9x.N``) would replace the fork, so fork builds check the fork's tags.
 
     Returns:
         Latest version string or None if fetch fails.
     """
+    if is_fork_build(__version__):
+        return fetch_latest_fork_version(timeout=2)
     try:
         url = "https://pypi.org/pypi/notebooklm-mcp-cli/json"
         req = urllib.request.Request(url, headers={"User-Agent": "notebooklm-mcp-cli"})
@@ -212,7 +222,8 @@ def server_info() -> dict[str, Any]:
     Returns:
         dict with version info:
         - version: Current installed version
-        - latest_version: Latest version on PyPI (or None if check failed)
+        - latest_version: Latest version on PyPI, or the fork's newest git tag
+          for a fork build (or None if check failed)
         - update_available: True if a newer version is available
         - auth_status: configured | stale | unverified | not_configured | error
         - storage_warning: Short warning if conflict/pending op exists (or None)
@@ -229,6 +240,12 @@ def server_info() -> dict[str, Any]:
     if latest:
         update_available = is_newer_version(__version__, latest)
 
+    if is_fork_build(__version__):
+        update_command, pip_update_command = fork_upgrade_commands(latest or __version__)
+    else:
+        update_command = "uv tool upgrade notebooklm-mcp-cli"
+        pip_update_command = "pip install --upgrade notebooklm-mcp-cli"
+
     info: dict[str, Any] = {
         "status": "success",
         "version": __version__,
@@ -236,8 +253,8 @@ def server_info() -> dict[str, Any]:
         "update_available": update_available,
         "auth_status": _check_auth_status(),
         "storage_warning": _check_storage_warning(),
-        "update_command": "uv tool upgrade notebooklm-mcp-cli",
-        "pip_update_command": "pip install --upgrade notebooklm-mcp-cli",
+        "update_command": update_command,
+        "pip_update_command": pip_update_command,
         "mcp_capabilities": _runtime_capabilities(),
         "provider_capabilities": {
             "status": "not_probed",

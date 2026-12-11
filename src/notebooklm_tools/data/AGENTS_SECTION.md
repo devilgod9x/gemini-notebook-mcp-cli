@@ -89,8 +89,8 @@ nlm pipeline run ingest-and-podcast --notebook <id> --input-url "https://..." --
 For complete command reference, troubleshooting, and workflows, install the full skill:
 
 ```bash
-# Install via uv
-uv tool install notebooklm-mcp-cli
+# Install via uv (this fork is not on PyPI; install from its git tag)
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1"
 
 # Then install/update skill for your AI tool
 nlm skill install <tool>  # Install (claude-code, agents, opencode, etc)

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (fork)
+- **Install docs no longer install upstream.** README, `GEMINI.md`, `docs/CLI_GUIDE.md`, `docs/GETTING_STARTED.md`, `docs/MCP_GUIDE.md`, the Vietnamese guide, the bundled `AGENTS_SECTION.md` and the desktop extension description told users to `pip`/`uv tool install notebooklm-mcp-cli`, which installs upstream's PyPI package without the fork's safety changes. They now install from the fork's git tag (`git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1`) and warn against upgrading from PyPI. README says this fork does not publish a `.mcpb` extension.
+- **Update check no longer offers upstream's release to a fork build.** For a `+devilgod9x.N` version, `nlm` and the MCP `server_info` tool now read the fork's git tags (GitHub API, cached as before) instead of PyPI, and print `uv tool install --force "git+…@<newest tag>"` / `pip install --upgrade "git+…@<newest tag>"` instead of `uv tool upgrade notebooklm-mcp-cli`, which replaced the fork with upstream. A cached PyPI result from before is ignored.
+- `docs/PROTOCOL_MAINTENANCE.md` no longer tells maintainers to read `debug_page.html` or raw DEBUG responses. Since upstream #390 the client saves no HTML and logs only RPC IDs, status and byte counts; the guide now points to Chrome DevTools on your own machine, describes the `SNlM0e`-only CSRF regex, and has updated line references.
+
 ## [0.19.0+devilgod9x.1] - 2026-12-12
 
 Fork release on top of upstream **0.19.0** (jacob-bd/gemini-notebook-mcp-cli). Merges the 151 upstream commits since 2026-10-02 (upstream 0.15.2 through 0.19.0, listed below) and keeps the fork's safety changes. Fork version numbers now use the upstream base plus a `+devilgod9x.N` suffix so they never collide with upstream releases.

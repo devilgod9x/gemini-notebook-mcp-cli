@@ -5,11 +5,12 @@ Complete command reference for the `nlm` command-line interface.
 ## Installation
 
 ```bash
+# This fork is not on PyPI (the PyPI package is upstream's); install from its git tag.
 # Using uv (recommended)
-uv tool install notebooklm-mcp-cli
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1"
 
 # Using pip
-pip install notebooklm-mcp-cli
+pip install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1"
 ```
 
 ## Authentication
