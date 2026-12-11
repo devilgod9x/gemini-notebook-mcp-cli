@@ -241,7 +241,10 @@ def server_info() -> dict[str, Any]:
         update_available = is_newer_version(__version__, latest)
 
     if is_fork_build(__version__):
-        update_command, pip_update_command = fork_upgrade_commands(latest or __version__)
+        # Only point at a newer release; otherwise reinstall what is running
+        # (never a command that would downgrade to an older tag).
+        target = latest if (update_available and latest) else __version__
+        update_command, pip_update_command = fork_upgrade_commands(target)
     else:
         update_command = "uv tool upgrade notebooklm-mcp-cli"
         pip_update_command = "pip install --upgrade notebooklm-mcp-cli"

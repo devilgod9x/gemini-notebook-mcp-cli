@@ -6,7 +6,7 @@ Complete reference for the Gemini Notebook (formerly Google NotebookLM) MCP serv
 
 ```bash
 # Install the package (this fork is not on PyPI; install from its git tag)
-uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1"
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"
 
 # Add to Claude Code
 claude mcp add --scope user gemini-notebook-mcp notebooklm-mcp

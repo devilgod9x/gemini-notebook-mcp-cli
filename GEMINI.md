@@ -21,14 +21,14 @@ The project uses `uv` for dependency management and tool installation.
 
 **From this fork's git tag (Recommended; not on PyPI — the PyPI package is upstream's):**
 ```bash
-uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1"
-# or: pip install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1"
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"
+# or: pip install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"
 ```
 
 **From Source (Development):**
 ```bash
-git clone https://github.com/YOUR_USERNAME/notebooklm-mcp.git
-cd notebooklm-mcp
+git clone https://github.com/devilgod9x/gemini-notebook-mcp-cli.git
+cd gemini-notebook-mcp-cli
 uv tool install .
 ```
 

@@ -625,4 +625,4 @@ nlm chat configure <id> --goal custom --prompt "Act as a tutor..."
    ```
 
 4. **GitHub Issues:**
-   https://github.com/jacob-bd/notebooklm-cli/issues
+   https://github.com/devilgod9x/gemini-notebook-mcp-cli/issues (this fork; upstream: https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues)

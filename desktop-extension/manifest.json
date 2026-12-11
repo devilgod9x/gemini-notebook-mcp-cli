@@ -2,9 +2,9 @@
   "manifest_version": "0.2",
   "name": "gemini-notebook-mcp",
   "display_name": "Gemini Notebook MCP Server",
-  "version": "0.19.0+devilgod9x.1",
+  "version": "0.19.0+devilgod9x.2",
   "description": "Connect Claude to Gemini Notebook. Create podcasts, research topics, generate quizzes, flashcards, mind maps, interactive sites, and more from your notebooks.",
-  "long_description": "This extension connects Claude Desktop to Gemini Notebook via the Model Context Protocol. It provides 55 tools for managing notebooks, sources, labels, chat sessions, research, sharing, usage, and generated content, including interactive reports and interactive sites.\n\n**Prerequisites:**\n1. Install the package from this fork's git tag (it is not on PyPI): `uv tool install \"git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1\"`\n2. Authenticate: Run `nlm login` to set up your Google account\n\n**Features:**\n- Create and manage notebooks\n- Add sources (URLs, YouTube, Google Drive, text, files)\n- Generate podcasts (Audio Overview)\n- Create quizzes, flashcards, mind maps, reports, interactive reports, and interactive sites\n- Research topics with web or Drive search",
+  "long_description": "This extension connects Claude Desktop to Gemini Notebook via the Model Context Protocol. It provides 55 tools for managing notebooks, sources, labels, chat sessions, research, sharing, usage, and generated content, including interactive reports and interactive sites.\n\n**Prerequisites:**\n1. Install the package from this fork's git tag (it is not on PyPI): `uv tool install \"git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2\"`\n2. Authenticate: Run `nlm login` to set up your Google account\n\n**Features:**\n- Create and manage notebooks\n- Add sources (URLs, YouTube, Google Drive, text, files)\n- Generate podcasts (Audio Overview)\n- Create quizzes, flashcards, mind maps, reports, interactive reports, and interactive sites\n- Research topics with web or Drive search",
   "author": {
     "name": "Jacob Ben-David",
     "email": "mail4j@duck.com",
@@ -12,11 +12,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/jacob-bd/gemini-notebook-mcp-cli"
+    "url": "https://github.com/devilgod9x/gemini-notebook-mcp-cli"
   },
-  "homepage": "https://github.com/jacob-bd/gemini-notebook-mcp-cli",
-  "documentation": "https://github.com/jacob-bd/gemini-notebook-mcp-cli#readme",
-  "support": "https://github.com/jacob-bd/gemini-notebook-mcp-cli/",
+  "homepage": "https://github.com/devilgod9x/gemini-notebook-mcp-cli",
+  "documentation": "https://github.com/devilgod9x/gemini-notebook-mcp-cli#readme",
+  "support": "https://github.com/devilgod9x/gemini-notebook-mcp-cli/issues",
   "server": {
     "type": "python",
     "entry_point": "run_server.py",

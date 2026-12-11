@@ -2,13 +2,13 @@
 
 ![Gemini Notebook MCP Header](docs/media/header.jpg)
 
-[![Fork release](https://img.shields.io/github/v/tag/devilgod9x/gemini-notebook-mcp-cli?label=fork%20release)](https://github.com/devilgod9x/gemini-notebook-mcp-cli/tags)
+[![Fork release](https://img.shields.io/github/v/tag/devilgod9x/gemini-notebook-mcp-cli?label=fork%20release&include_prereleases&sort=semver&filter=*-devilgod9x.*)](https://github.com/devilgod9x/gemini-notebook-mcp-cli/tags)
 [![Upstream](https://img.shields.io/badge/upstream-jacob--bd%2Fgemini--notebook--mcp--cli-blue)](https://github.com/jacob-bd/gemini-notebook-mcp-cli)
 [![License](https://img.shields.io/pypi/l/notebooklm-mcp-cli)](https://github.com/jacob-bd/gemini-notebook-mcp-cli/blob/main/LICENSE)
 
 **Programmatic access to Gemini Notebook** — via command-line interface (CLI) or Model Context Protocol (MCP) server.
 
-> 🍴 **This is a fork** of [jacob-bd/gemini-notebook-mcp-cli](https://github.com/jacob-bd/gemini-notebook-mcp-cli) with extra safety changes (confirmation for batch/pipeline Studio runs, optional bearer token for HTTP MCP, browser-login cleanup, Windows storage hardening). It is **not published to PyPI**: the `notebooklm-mcp-cli` package on PyPI is upstream's and does not include these changes. Install from this fork's git tags as shown below. Fork versions look like `0.19.0+devilgod9x.1` (upstream base + fork release number); the tags look like `v0.19.0-devilgod9x.1`.
+> 🍴 **This is a fork** of [jacob-bd/gemini-notebook-mcp-cli](https://github.com/jacob-bd/gemini-notebook-mcp-cli) with extra safety changes (confirmation for batch/pipeline Studio runs, optional bearer token for HTTP MCP, browser-login cleanup, Windows storage hardening). It is **not published to PyPI**: the `notebooklm-mcp-cli` package on PyPI is upstream's and does not include these changes. Install from this fork's git tags as shown below. Fork versions look like `0.19.0+devilgod9x.1` (upstream base + fork release number); the tags look like `v0.19.0-devilgod9x.2`.
 
 > 🚨 **New: Protected login storage (recommended)**
 > Your saved Google login can now be encrypted, with its key kept in your computer's keychain instead of a plain file. We highly recommend everyone switch on a personal computer:
@@ -60,7 +60,7 @@ Three commands take you from nothing to a connected AI assistant:
 1. Install (gives you `nlm` and the MCP server):
 
 ```bash
-uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1"
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"
 ```
 
 2. Sign in to your Google account:
@@ -184,26 +184,26 @@ Install from this fork's git tag (requires `git` on PATH). The package is **not 
 ### Using uv (Recommended)
 
 ```bash
-uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1"
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"
 ```
 
 ### Using uvx (Run Without Install)
 
 ```bash
-uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1" nlm --help
-uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1" notebooklm-mcp
+uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2" nlm --help
+uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2" notebooklm-mcp
 ```
 
 ### Using pip
 
 ```bash
-pip install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1"
+pip install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"
 ```
 
 ### Using pipx
 
 ```bash
-pipx install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1"
+pipx install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"
 ```
 
 **After installation, you get:**
@@ -240,7 +240,7 @@ pip install --upgrade "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli
 pipx install --force "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@<newest tag>"
 ```
 
-Do not run `uv tool upgrade notebooklm-mcp-cli` against PyPI or `pip install --upgrade notebooklm-mcp-cli`: they replace the fork with upstream's package.
+`uv tool upgrade notebooklm-mcp-cli` and `pipx upgrade` keep the tag you installed, so they do not move to a new fork release. Do not run `pip install --upgrade notebooklm-mcp-cli` or `uv tool install notebooklm-mcp-cli` (without the git URL): they replace the fork with upstream's PyPI package.
 
 After upgrading, restart your AI tool to reconnect to the updated MCP server:
 
@@ -279,7 +279,7 @@ uv tool uninstall notebooklm-mcp-server
 After removing legacy packages, reinstall to fix symlinks:
 
 ```bash
-uv tool install --force "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1"
+uv tool install --force "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"
 ```
 
 > **Why `--force`?** When multiple packages provide the same executable, `uv` can leave broken symlinks after uninstalling. The `--force` flag ensures clean symlinks.
@@ -563,8 +563,8 @@ If you don't want to install the package, you can use `uvx` to run on-the-fly:
 
 ```bash
 # Run CLI commands directly
-uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1" nlm setup add cursor
-uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1" nlm login
+uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2" nlm setup add cursor
+uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2" nlm login
 ```
 
 For tools that use JSON config, point them to uvx:
@@ -574,7 +574,7 @@ For tools that use JSON config, point them to uvx:
   "mcpServers": {
     "gemini-notebook-mcp": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.1", "notebooklm-mcp"]
+      "args": ["--from", "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2", "notebooklm-mcp"]
     }
   }
 }
@@ -742,9 +742,9 @@ If the `cdp_in_page` probe succeeds while normal replay fails, see
 **Symptoms:**
 
 - `uv tool upgrade notebooklm-mcp-cli` keeps the old version, or
-- after an upgrade, `nlm --version` no longer ends in `+devilgod9x.N` (upstream's PyPI package replaced the fork)
+- `nlm --version` no longer ends in `+devilgod9x.N` (upstream's PyPI package replaced the fork after `pip install --upgrade notebooklm-mcp-cli` or a plain `uv tool install notebooklm-mcp-cli`)
 
-**Why this happens:** this fork is installed from a pinned git tag, so `uv tool upgrade` stays on that tag. Upgrading against PyPI installs upstream's package instead of the fork.
+**Why this happens:** this fork is installed from a pinned git tag, so `uv tool upgrade` stays on that tag. Installing by package name from PyPI installs upstream's package instead of the fork.
 
 **Fix — reinstall from the newest tag:**
 

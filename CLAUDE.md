@@ -357,6 +357,8 @@ When adding new features:
 - `src/notebooklm_tools/data/AGENTS_SECTION.md` → `<!-- nlm-version: X.Y.Z -->`
 - `desktop-extension/manifest.json` → `"version": "X.Y.Z"`
 
+**Fork releases (`X.Y.Z+devilgod9x.N`):** also replace the pinned tag `vX.Y.Z-devilgod9x.N` in the install docs (README, GEMINI.md, docs/*, `data/AGENTS_SECTION.md`, `desktop-extension/manifest.json`); `tests/test_fork_versioning.py` fails if any doc pins a different fork tag. After the release PR is merged (with a merge commit), tag the merge commit and push only that tag. Never create a GitHub Release for a fork version.
+
 **CHANGELOG.md is also REQUIRED on every release** — add the `[X.Y.Z]` section at the top of `CHANGELOG.md` BEFORE committing the version bump. This is not optional and is not covered by the CI version-alignment check. Include:
 - A dated header: `## [X.Y.Z] - YYYY-MM-DD`
 - All Added / Fixed / Changed / Removed sections with full descriptions

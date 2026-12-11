@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 import urllib.request
 
 from packaging.version import InvalidVersion, Version
@@ -71,20 +72,55 @@ def latest_fork_version(tag_names: list[str]) -> str | None:
     return max(versions, key=Version)
 
 
+FORK_TAGS_MAX_PAGES = 5
+_LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+
+
+def _next_page_url(link_header: str | None) -> str | None:
+    """Return the rel="next" URL from a GitHub Link header, if it stays on api.github.com."""
+    if not link_header:
+        return None
+    match = _LINK_NEXT_RE.search(link_header)
+    if not match or not match.group(1).startswith("https://api.github.com/"):
+        return None
+    return match.group(1)
+
+
 def fetch_latest_fork_version(timeout: float = 2) -> str | None:
-    """Return the newest fork release from the fork's GitHub tags, or None on any failure."""
-    try:
-        req = urllib.request.Request(
-            FORK_TAGS_API_URL,
-            headers={"User-Agent": "notebooklm-mcp-cli", "Accept": "application/vnd.github+json"},
+    """Return the newest fork release from the fork's GitHub tags, or None on any failure.
+
+    Follows GitHub's pagination (at most ``FORK_TAGS_MAX_PAGES`` pages) so a newer
+    tag is not missed once the repository has more than 100 tags. ``timeout`` is
+    the budget for the whole lookup, not per page.
+    """
+    deadline = time.monotonic() + timeout
+    url: str | None = FORK_TAGS_API_URL
+    names: list[str] = []
+    for _ in range(FORK_TAGS_MAX_PAGES):
+        if url is None:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "notebooklm-mcp-cli",
+                    "Accept": "application/vnd.github+json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=remaining) as response:
+                data = json.loads(response.read().decode())
+                link = response.headers.get("Link") if response.headers else None
+        except Exception:
+            return None
+        if not isinstance(data, list):
+            return None
+        names.extend(
+            t["name"] for t in data if isinstance(t, dict) and isinstance(t.get("name"), str)
         )
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            data = json.loads(response.read().decode())
-    except Exception:
-        return None
-    if not isinstance(data, list):
-        return None
-    names = [t.get("name") for t in data if isinstance(t, dict) and isinstance(t.get("name"), str)]
+        url = _next_page_url(link if isinstance(link, str) else None)
     return latest_fork_version(names)
 
 
