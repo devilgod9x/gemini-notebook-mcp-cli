@@ -7,6 +7,7 @@ Storage location: ~/.notebooklm-mcp-cli/ (unified for CLI and MCP)
 """
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -20,6 +21,9 @@ from notebooklm_tools.utils.config import get_base_url
 
 # Use logging instead of print to avoid corrupting MCP stdio protocol
 logger = logging.getLogger(__name__)
+
+_WINDOWS_SHARE_RETRY_ATTEMPTS = 8 if os.name == "nt" else 1
+_WINDOWS_SHARE_RETRY_BASE_DELAY = 0.01
 
 
 @dataclass
@@ -161,8 +165,7 @@ def load_cached_tokens(profile_name: str | None = None) -> AuthTokens | None:
         return None
 
     try:
-        with open(cache_path, encoding="utf-8") as f:
-            data = json.load(f)
+        data = _read_json_with_windows_retry(cache_path)
         tokens = AuthTokens.from_dict(data)
 
         # Just warn if tokens are old, but still return them
@@ -176,26 +179,34 @@ def load_cached_tokens(profile_name: str | None = None) -> AuthTokens | None:
         return None
 
 
-_REPLACE_RETRY_ATTEMPTS = 20
-_REPLACE_RETRY_DELAY_SECONDS = 0.05
+def _read_json_with_windows_retry(path: Path) -> Any:
+    """Read JSON, tolerating transient Windows file-sharing violations.
 
-
-def _replace_with_retry(src: Path, dst: Path) -> None:
-    """os.replace with a bounded retry for transient Windows sharing violations.
-
-    On Windows, replacing a file fails with PermissionError while another handle
-    (a concurrent reader, antivirus, an indexer) has it open. The handle is
-    normally released within milliseconds, so retry briefly before giving up.
-    POSIX never needs this and fails immediately.
+    File-mode auth permits lock-free readers while writers use atomic
+    replacement. Windows can briefly deny a read while the destination is
+    being replaced, so retry only within a small bounded platform-specific
+    window. POSIX behavior remains single-attempt.
     """
-    for attempt in range(_REPLACE_RETRY_ATTEMPTS):
+    for attempt in range(_WINDOWS_SHARE_RETRY_ATTEMPTS):
         try:
-            os.replace(src, dst)
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if attempt + 1 >= _WINDOWS_SHARE_RETRY_ATTEMPTS:
+                raise
+            time.sleep(_WINDOWS_SHARE_RETRY_BASE_DELAY * (attempt + 1))
+    raise RuntimeError("unreachable")
+
+
+def _replace_with_windows_retry(source: Path, destination: Path) -> None:
+    """Atomically replace a file, retrying transient Windows sharing violations."""
+    for attempt in range(_WINDOWS_SHARE_RETRY_ATTEMPTS):
+        try:
+            os.replace(source, destination)
             return
         except PermissionError:
-            if os.name != "nt" or attempt == _REPLACE_RETRY_ATTEMPTS - 1:
+            if attempt + 1 >= _WINDOWS_SHARE_RETRY_ATTEMPTS:
                 raise
-            time.sleep(_REPLACE_RETRY_DELAY_SECONDS)
+            time.sleep(_WINDOWS_SHARE_RETRY_BASE_DELAY * (attempt + 1))
 
 
 def _atomic_write_json(target_path: Path, data: Any) -> None:
@@ -216,11 +227,30 @@ def _atomic_write_json(target_path: Path, data: Any) -> None:
             with contextlib.suppress(OSError):
                 os.close(fd)
             raise
-        _replace_with_retry(tmp_path, target_path)
+        _replace_with_windows_retry(tmp_path, target_path)
     finally:
         if tmp_path.exists():
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
+
+
+def auth_state_fingerprint(tokens: Any | None) -> str:
+    """Opaque digest of persisted file-mode authentication state.
+
+    Used as a compare-and-save guard under the profile lock. Never log or
+    expose the credential material (or its digest) to users.
+    """
+    if tokens is None:
+        return hashlib.sha256(b"missing-auth-profile").hexdigest()
+    state = {
+        "cookies": getattr(tokens, "cookies", None),
+        "csrf_token": getattr(tokens, "csrf_token", None) or "",
+        "session_id": getattr(tokens, "session_id", None) or "",
+        "build_label": getattr(tokens, "build_label", None) or "",
+        "base_host": getattr(tokens, "base_host", None) or "",
+    }
+    canonical = json.dumps(state, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def save_tokens_to_cache(
@@ -229,6 +259,7 @@ def save_tokens_to_cache(
     profile_name: str | None = None,
     expected_revision: str | None = None,
     force: bool = True,
+    expected_file_fingerprint: str | None = None,
 ) -> str | None:
     """Save tokens to a profile and mirror the configured default to auth.json in file mode.
 
@@ -249,6 +280,15 @@ def save_tokens_to_cache(
 
     with get_profile_lock(target_profile):
         disk_mode = get_raw_on_disk_storage_mode(target_profile)
+        # File-mode profiles have no encrypted envelope revision. Compare the
+        # complete saved auth state while holding the same profile write lock.
+        if disk_mode == "file" and expected_file_fingerprint is not None:
+            manager = get_auth_manager(target_profile)
+            current = manager.load_profile(force_reload=True) if manager.profile_exists() else None
+            if auth_state_fingerprint(current) != expected_file_fingerprint:
+                from notebooklm_tools.core.credential_store import StaleRevisionError
+
+                raise StaleRevisionError(target_profile, "file-state-changed", None)
         if expected_revision is not None:
             from notebooklm_tools.core.credential_store import (
                 StaleRevisionError,
@@ -263,12 +303,29 @@ def save_tokens_to_cache(
             else:
                 raise StaleRevisionError(target_profile, expected_revision, None)
 
-        if (
-            disk_mode == "file"
-            and target_profile == default_profile
-            and os.environ.get(DISABLE_ROOT_AUTH_MIRROR_ENV) != "1"
-        ):
-            root_cache = get_cache_path()
+        is_default_file_profile = disk_mode == "file" and target_profile == default_profile
+        publish_root_mirror = (
+            is_default_file_profile and os.environ.get(DISABLE_ROOT_AUTH_MIRROR_ENV) != "1"
+        )
+        root_cache = get_cache_path()
+        root_data: dict[str, Any] | None = None
+        if is_default_file_profile:
+            # The root cache is a legacy mirror, never an authority over an
+            # existing profile. Reject a stale mirror being written back even
+            # when force=True (which only bypasses account replacement checks).
+            manager = get_auth_manager(target_profile)
+            if root_cache.exists() and manager.profile_exists():
+                try:
+                    mirrored = _read_json_with_windows_retry(root_cache)
+                except (OSError, ValueError):
+                    mirrored = None
+                if isinstance(mirrored, dict) and mirrored.get("cookies") == tokens.cookies:
+                    current = manager.load_profile(force_reload=True)
+                    if current.cookies != tokens.cookies:
+                        from notebooklm_tools.core.credential_store import StaleRevisionError
+
+                        raise StaleRevisionError(target_profile, "stale-root-mirror", None)
+        if publish_root_mirror:
             root_data = {
                 "cookies": tokens.cookies,
                 "csrf_token": tokens.csrf_token or "",
@@ -283,7 +340,6 @@ def save_tokens_to_cache(
                     m = json.loads(meta_path.read_text(encoding="utf-8"))
                     if isinstance(m, dict) and m.get("email"):
                         root_data["email"] = m["email"]
-            _atomic_write_json(root_cache, root_data)
 
         manager = get_auth_manager(target_profile)
         saved_profile = manager.save_profile(
@@ -295,6 +351,12 @@ def save_tokens_to_cache(
             force=force,
             expected_revision=expected_revision,
         )
+        # Publish the legacy root mirror only after the canonical profile save
+        # succeeds. A rejected or failed profile write must not publish tokens.
+        # NOTEBOOKLM_DISABLE_ROOT_AUTH_MIRROR=1 skips publication only; the
+        # stale-root check above still runs for an existing legacy mirror.
+        if publish_root_mirror and root_data is not None:
+            _atomic_write_json(root_cache, root_data)
 
     if not silent:
         logger.info(f"Auth tokens cached for profile '{target_profile}'")
@@ -335,19 +397,8 @@ def extract_csrf_from_page_source(html: str) -> str | None:
     """
     import re
 
-    # Try different patterns for CSRF token
-    patterns = [
-        r'"SNlM0e":"([^"]+)"',  # WIZ_global_data.SNlM0e
-        r'at=([^&"]+)',  # Direct at= value
-        r'"FdrFJe":"([^"]+)"',  # Alternative location
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, html)
-        if match:
-            return match.group(1)
-
-    return None
+    match = re.search(r'"SNlM0e":"([^"]+)"', html)
+    return match.group(1) if match else None
 
 
 def extract_session_id_from_page(html: str) -> str | None:
@@ -356,7 +407,7 @@ def extract_session_id_from_page(html: str) -> str | None:
 
     patterns = [
         r'"FdrFJe":"([^"]+)"',
-        r"f\.sid=(\d+)",
+        r"f\.sid=(-?\d+)",
     ]
 
     for pattern in patterns:
@@ -572,7 +623,7 @@ class AuthManager:
             metadata: dict[str, Any] = {}
             if self.metadata_file.exists():
                 with contextlib.suppress(Exception):
-                    metadata = json.loads(self.metadata_file.read_text(encoding="utf-8"))
+                    metadata = _read_json_with_windows_retry(self.metadata_file)
 
             store = CredentialStore()
             # If read_credentials raises a store error (e.g. BackendUnavailableError, MissingKeyError),
@@ -653,10 +704,10 @@ class AuthManager:
             lock.release()
 
     def _read_file_mode_files_unlocked(self) -> tuple[Any, dict[str, Any]]:
-        cookies = json.loads(self.cookies_file.read_text(encoding="utf-8"))
+        cookies = _read_json_with_windows_retry(self.cookies_file)
         metadata: dict[str, Any] = {}
         if self.metadata_file.exists():
-            metadata = json.loads(self.metadata_file.read_text(encoding="utf-8"))
+            metadata = _read_json_with_windows_retry(self.metadata_file)
         return cookies, metadata
 
     def save_profile(
@@ -1132,6 +1183,8 @@ def check_auth(
         return AuthCheckResult(valid=False, reason="no_tokens", live=live, profile=profile)
 
     if not live:
+        if not validate_cookies(cookie_dict):
+            return AuthCheckResult(valid=False, reason="expired", live=False, profile=profile)
         # Pure heuristic based on last successful validation
         if p.last_validated:
             # Consider anything validated in the last 7 days as good for the
@@ -1153,10 +1206,10 @@ def check_auth(
         final_url = str(resp.url)
         redirected_to_login = "accounts.google.com" in final_url
 
-        if not redirected_to_login and resp.status_code == 200:
+        csrf = extract_csrf_from_page_source(resp.text) or ""
+        if not redirected_to_login and resp.status_code == 200 and csrf:
             # Clean authenticated homepage: fast positive. Extract fresh CSRF
             # while we're here and record last_validated.
-            csrf = extract_csrf_from_page_source(resp.text) or ""
             manager.save_profile(
                 cookies=p.cookies,
                 csrf_token=csrf or p.csrf_token,
@@ -1173,7 +1226,7 @@ def check_auth(
                 details={"csrf_token": csrf} if csrf else None,
             )
 
-        if not redirected_to_login:
+        if not redirected_to_login and resp.status_code != 200:
             return AuthCheckResult(
                 valid=False,
                 reason=f"http_{resp.status_code}",
@@ -1181,8 +1234,8 @@ def check_auth(
                 profile=profile,
             )
 
-        # A homepage login redirect is not definitive. Some live sessions still
-        # bounce there, while the batchexecute API accepts the same cookies.
+        # A redirect or a public landing page without CSRF cannot prove auth.
+        # Some live sessions still work through the batchexecute API.
 
     except Exception as exc:
         # Network / timeout / etc. — be conservative but do not lie.
@@ -1195,8 +1248,7 @@ def check_auth(
             details={"exception": str(exc)},
         )
 
-    # Homepage bounced to login. Confirm with the RPC path real operations use
-    # before declaring the profile expired.
+    # Confirm with the RPC path real operations use before declaring expiry.
     try:
         from notebooklm_tools.core.client import NotebookLMClient
         from notebooklm_tools.core.errors import ClientAuthenticationError

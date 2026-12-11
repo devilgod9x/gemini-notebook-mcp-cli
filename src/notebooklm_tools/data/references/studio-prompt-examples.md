@@ -109,6 +109,178 @@ One row per [entity]. N/A if not in sources.
 
 ---
 
+## Comic Prompts
+
+### Visual review & targeted revision loop (comics and slide decks)
+
+When the user asks you to review a generated comic or slide deck for hallucinations, typos, or visual slop:
+
+```python
+# 1. Download all pages/slides directly as PNGs (no PDF conversion needed)
+download_artifact(notebook_id="<id>", artifact_type="comic", output_path="comic_review", comic_format="png")
+# Or for slide decks:
+download_artifact(notebook_id="<id>", artifact_type="slide_deck", output_path="slides_review", slide_deck_format="png")
+
+# 2. Inspect the PNGs against sources, report issues by page/slide number, and on user approval revise:
+studio_revise(
+    notebook_id="<id>",
+    artifact_id="<comic-id>",
+    confirm=True,
+    slide_instructions=[
+        {"slide": 2, "instruction": "Fix speech bubble text to read '[EXACT TEXT]'. Change only [CHARACTER]'s coat to red; keep other characters and layout the same."}
+    ],
+    add_pages=[
+        {"after": 0, "instruction": "Cover titled '[TITLE]', showing [CHARACTER: fixed hair, clothes] in the same art style."}
+    ],
+)
+
+# 3. After the revised artifact completes, re-download ONLY the modified pages to verify:
+download_artifact(
+    notebook_id="<id>",
+    artifact_type="comic",
+    artifact_id="<revised-comic-id>",
+    output_path="comic_verify",
+    comic_format="png",
+    pages=[1, 3],
+    wait=True,
+    wait_timeout=1200,
+)
+```
+
+Optional; see "Optimizing comics for a specific use case" and "Writing the comic prompt" in `studio-prompting-guide.md`. Replace the brackets.
+
+### Fast track
+```
+For [reader]. Tell [topic] as a short story with a clear problem and payoff.
+Short speech bubbles, one idea per panel. Use only uploaded sources.
+```
+```python
+studio_create(notebook_id="<id>", artifact_type="comic", focus_prompt="...", confirm=True)
+```
+
+### Explain a concept (default, medium, landscape)
+```
+For curious beginners. Answer one question: [how/why X].
+Lead: [name], [2-3 fixed visual traits], who starts with a common misconception and works it out.
+Structure: misconception → 2-3 clear visual steps → "aha" payoff.
+One idea per panel, max 1-2 short sentences per speech bubble, crisp legible lettering.
+Last panel states the takeaway: "[one line]". Use only uploaded sources.
+```
+
+### Product / workflow showcase (default, medium, landscape)
+```
+For [audience, e.g. builders or prospects]. Show how [system/workflow] solves [pain point].
+Characters: [Lead A: visual traits] asks if [skeptical question]; [Lead B: visual traits] walks through the workflow.
+Show the exact gates/stages in order: [stage 1] → [stage 2] → [stage 3] → [outcome].
+Keep these exact names/terms: [terms]. Short speech bubbles, clear gutters, no crowded text blocks.
+Use only uploaded sources. Do not invent features or metrics.
+```
+
+### Process or onboarding (default or kawaii, medium, portrait for phones)
+```
+For new [role]. Follow [name], [2-3 fixed visual traits], through [process] on their first day.
+Show these steps in exact order: [step 1], [step 2], [step 3]. Keep these terms verbatim: [terms].
+Friendly, practical, no sarcasm. Short speech bubbles so it stays readable on mobile.
+Use only uploaded sources.
+```
+
+### Social / LinkedIn micro-strip (default or watercolor, one_page, portrait)
+```
+Single-page comic strip for [audience] sharing one sharp insight: [core insight].
+3-4 roomy panels: relatable hook → visual twist → concrete example → punchy takeaway "[quote]".
+Minimal text, bold visual contrast, zero filler. Use only uploaded sources.
+```
+
+### Story or case-study retelling (watercolor or fantasy, long, landscape)
+```
+Retell [events] as an engaging visual narrative. Lead: [name], [2-3 fixed visual traits].
+Arc: open on the core challenge → build through [turning points] → close on [payoff/lesson].
+Favor expressive visual action over narration boxes; keep speech bubbles brief and legible.
+Use only uploaded sources.
+```
+
+### Two-step script grounding (when exact beats and dialogue matter)
+```text
+# Step 1 (notebook_query): Draft a tight [N]-page comic script from the sources.
+# Specify per page: Panel 1..4 visual action, fixed character appearances, and short verbatim bubbles.
+# Step 2 (source_add): Save the approved script as a text source in the notebook.
+# Step 3 (studio_create): Pass source_ids=[script_source_id, ...] and a short focus_prompt:
+Follow the uploaded comic script page by page. Keep character appearances consistent across all pages,
+use the script's dialogue verbatim in clean speech bubbles, and do not invent extra scenes.
+```
+
+---
+
+## Interactive Site Prompts (`artifact_type="site"`)
+
+**Always guided** — see **[interactive-sites-guide.md](interactive-sites-guide.md)** for the full consultation workflow, bold frontend craft rules, 8 archetype blueprints, and revision playbook. Sites reward **detailed, structured Markdown specs** (never lazy 1-liners).
+
+### Gamified "Connections" Study Board (with Web Audio SFX, Confetti & Distractor Engineering)
+```markdown
+Create a modern, responsive, standalone interactive study web app titled "[Topic] Connections".
+Feature a sleek dark-mode aesthetic, tactile touch/click-friendly cards, dynamic synthesized Web Audio API sound effects (with a Mute/Unmute toggle), celebratory confetti animations on victory, and source-grounded explanations for every group.
+
+### 1. Core Concept & 4 Pillars
+Focus on these 4 core categories from the sources:
+1. **[Category 1]**  2. **[Category 2]**  3. **[Category 3]**  4. **[Category 4]**
+Across each category, include cards representing the 4 fundamental pillars:
+- 🟡 **[Pillar A]**  🟢 **[Pillar B]**  🔵 **[Pillar C]**  🟣 **[Pillar D]**
+
+### 2. Gameplay Mechanics & State Management
+- Shuffled 4x4 grid of 16 interactive cards; allow selecting up to 4 with border glow and elevation.
+- When 4 matching cards are submitted, animate and merge them into a full-width Solved Category Banner with a clear category title badge and immediate source-grounded rationale explaining why those 4 belong together.
+- "One away..." detection: if 3 of 4 match a category, trigger a subtle shake animation and prompt.
+- Max 4 mistakes tracker before revealing remaining groups; floating controls for Deselect All, Shuffle, and Mute / Unmute Audio.
+
+### 3. Distractor Engineering & Traps
+- Deliberately highlight look-alike concepts and common confusions from the sources: [list 2-3 specific traps].
+
+### 4. Post-Game Synthesis Matrix
+- On completion, unlock a full Comparative Summary Table across all 4 categories plus a High-Yield Takeaways callout.
+
+Use ONLY facts and relationships from the uploaded sources. Do not invent data.
+```
+
+### Kids Interactive Learning Adventure (Ages 8–14)
+```markdown
+Create an ultra-creative, vibrant, playful interactive learning adventure web app for curious [age range] year olds exploring [topic] from the uploaded sources.
+
+### Visual & Creative Art Direction
+- Joyful kids science-museum / arcade exhibit energy: bold chromatic color-blocking (bright sunlit canvas with cobalt, sunny yellow, coral, mint, and violet accents), chunky oversized geometric display typography, custom animated inline SVG illustrations, tactile hover/click animations, and zero boring walls of text.
+- Open with a joyful hero stage featuring an animated inline SVG showcase and a sticky Adventure Progress Bar that fills with stars as sections are explored.
+
+### Interactive Playgrounds
+1. **Hands-On Interactive Lab (HTML5 Canvas or SVG):** Let kids manipulate [core mechanism/experiment] directly with playful buttons and visual feedback.
+2. **3D Flip-Card Arcade:** Colorful animated flip cards explaining key concepts and vocabulary in kid-friendly language.
+3. **Visual Showdown & Timeline:** Interactive comparison chart/toggle plus a clickable adventure timeline with pop-up fact drawers.
+4. **5-Question Boss Quiz:** Gamified multiple-choice challenge with Web Audio chimes (muteable), instant source-backed explanations, star score counter, and a celebratory completion badge.
+
+Use ONLY facts and concepts from the uploaded sources, explained clearly and enthusiastically for ages [age range].
+```
+
+### Dramatic Dark Tech / Executive Decision Showcase
+```markdown
+Design a bold, magazine-grade interactive web app comparing [options/entities] for [audience & goal].
+
+### Visual & Art Direction
+- High-contrast dark studio aesthetic: deep midnight obsidian surfaces, luminous cyan/emerald/amber accents, glowing active states, expressive full-width editorial hero, bespoke animated inline SVG architecture diagram, Chart.js scaling visuals, and varied section pacing (no boring flat gray form boxes; no quiz).
+
+### Interactive Experiences
+1. **Interactive Architecture Visualizer:** Clickable bespoke inline SVG comparing how each option works.
+2. **Live Budget / Stack Simulator:** Interactive squad/category selectors with instant presets and a live animated ceiling meter against [budget/constraint].
+3. **Weighted Priority Sliders:** Drag the [N] rubric sliders to re-rank options live with visual score bars.
+4. **Risks & Source Contradictions Spotlight:** Interactive comparison cards explicitly highlighting tradeoffs and where sources disagree.
+5. **Interactive Rollout Timeline:** Week-by-week clickable milestones with checkable progress gates.
+
+Use ONLY facts, pricing, metrics, and constraints from the uploaded sources. Mark unavailable figures as "Not in sources".
+```
+```python
+studio_create(notebook_id="<id>", artifact_type="site", focus_prompt="...", language="en", confirm=True)
+download_artifact(notebook_id="<id>", artifact_type="site", output_path="app.html", artifact_id="<site-id>", wait=True, wait_timeout=600)
+```
+
+---
+
 ## Guided Templates (Full Prompts)
 
 Use for high-stakes deliverables, vague requests, or when user asks to see the prompt. **Cinematic is always guided.**

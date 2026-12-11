@@ -83,10 +83,12 @@ save_auth_tokens(cookies=<cookie_header>)
 | `NOTEBOOKLM_SESSION_ID` | No | (DEPRECATED - auto-extracted) |
 | `NOTEBOOKLM_BL` | No | Override for build label / bl URL param (auto-extracted from page) |
 | `NOTEBOOKLM_HL` | No | Interface language and default artifact language (default: `en`) |
+| `NOTEBOOKLM_AUTH_RECOVERY_COOLDOWN_SECONDS` | No | Automatic browser recovery cooldown per profile/process (default: 900; 0 disables) |
+| `NOTEBOOKLM_AUTH_MAX_HEADLESS_FAILURES` | No | Automatic browser recovery failure ceiling per profile/process (default: 3; 0 disables) |
 | `NOTEBOOKLM_RPC_OVERRIDES` | No | Hot-patch rotated batchexecute RPC method IDs without a release. JSON object mapping `BaseClient` RPC attribute names to new IDs, e.g. `{"RPC_LIST_NOTEBOOKS": "abc123"}` |
 | `NOTEBOOKLM_DISABLE_HEADLESS_REFRESH` | No | Set to `1` to disable the automatic headless self-heal and `nlm auth refresh`. Use on Google Workspace accounts whose session is revoked when the saved browser profile is relaunched (issue #330) |
 | `NOTEBOOKLM_DISABLE_ROOT_AUTH_MIRROR` | No | Set to `1` to stop writing the root `auth.json` copy of the default profile in File mode (kept only for old external scripts; it doubles the plain-text exposure). An existing root `auth.json` is not deleted automatically |
-| `NOTEBOOKLM_MCP_AUTH_TOKEN` | No | Set to a 16+ character secret to require `Authorization: Bearer <token>` on every HTTP/SSE MCP request (middleware in `mcp/http_auth.py`). Off by default; the server refuses to start with a shorter token |
+| `NOTEBOOKLM_MCP_AUTH_TOKEN` | No | Set to a 16+ character secret to require `Authorization: Bearer <token>` on every HTTP/SSE MCP request except `GET`/`HEAD` on `/health` and `/healthz` (middleware in `mcp/http_auth.py`). Off by default; the server refuses to start with a shorter token |
 | `NOTEBOOKLM_ENABLE_MCP_PROBE` | No | Set to `1` to enable the background OS-keystore probe thread the MCP server starts on launch, which decides whether to attach a one-time "consider Protected mode" notice to a tool response. Disabled by default so the server has no non-essential background activity. |
 
 ### Resilience: rotated RPC IDs
@@ -148,6 +150,7 @@ src/notebooklm_tools/
 - `cli/` and `mcp/` are thin wrappers: they handle UX concerns (prompts, spinners, JSON responses) and delegate to `services/`
 - `services/` contains all business logic, validation, and error handling. Returns typed dicts.
 - `cli/` and `mcp/` must NOT import from `core/` directly — always go through `services/`
+- Shared primitives (error types, aliases, credential storage, notices, cookie parsing) are re-exported through `services/` with lazy PEP 562 lookups, following `services/auth.py`. `tests/test_layering.py` enforces the boundary.
 - `services/` raises `ServiceError`/`ValidationError` — never raw exceptions
 
 **Storage Structure (`~/.notebooklm-mcp-cli/`):**
@@ -203,6 +206,8 @@ don't read local skill folders.
 | `source_add` | Add source (url, text, drive, file) |
 | `notebook_query` | Ask questions (AI answers!) |
 | `chat_list` | List chat sessions for a notebook |
+| `chat_delete` | Permanently delete chat history (REQUIRES confirmation) |
+| `source_search` | Experimental, off-by-default source passage retrieval |
 | `chat_get` | Get full transcript of a chat session (defaults to latest) |
 | `chat_export` | Export a chat transcript to Markdown or JSON |
 | `source_list_drive` | List sources with types, check Drive freshness |
@@ -224,7 +229,7 @@ don't read local skill folders.
 | `notebook_share_public` | Enable/disable public link access |
 | `notebook_share_invite` | Invite collaborator by email |
 | `save_auth_tokens` | Save tokens extracted via Chrome DevTools MCP |
-| `refresh_auth` | Reload auth tokens or run headless auth |
+| `refresh_auth` | Reload/validate auth or run headless recovery; optional `profile` targets an account without switching the active account |
 | `note_create` | Create a note in a notebook |
 | `note_list` | List all notes in a notebook |
 | `note_update` | Update a note's content or title |
@@ -235,6 +240,7 @@ don't read local skill folders.
 | `chat_save_to_note` | Save a chat (or one turn) as a Note |
 
 **IMPORTANT - Operations Requiring Confirmation:**
+- `chat_delete` requires `confirm=True` - deletion is IRREVERSIBLE
 - `notebook_delete` requires `confirm=True` - deletion is IRREVERSIBLE
 - `source_delete` requires `confirm=True` - deletion is IRREVERSIBLE
 - `source_sync_drive` requires `confirm=True` - always show stale sources first via `source_list_drive`

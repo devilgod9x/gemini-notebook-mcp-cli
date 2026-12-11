@@ -292,3 +292,73 @@ class TestPipelineRun:
         )
         assert result["succeeded"] == 1
         mock_chat.query.assert_called_once()
+
+
+def test_studio_create_comic_step_rejected_before_api_call(mock_client):
+    from notebooklm_tools.services.pipeline import _execute_step
+
+    with patch("notebooklm_tools.services.pipeline.studio_service") as mock_studio:
+        with pytest.raises(ValidationError, match="not supported in batch/pipeline"):
+            _execute_step(mock_client, "nb-1", "studio_create", {"artifact_type": "comic"})
+        mock_studio.create_artifact.assert_not_called()
+    mock_client.create_comic.assert_not_called()
+
+
+def test_pipeline_create_rejects_comic_step_and_writes_nothing(pipelines_dir):
+    with pytest.raises(ValidationError, match="not supported in batch/pipeline"):
+        pipeline_create(
+            "comic-pipe",
+            "desc",
+            [{"action": "studio_create", "params": {"artifact_type": "comic"}}],
+        )
+    assert not (pipelines_dir / "comic-pipe.yaml").exists()
+
+
+def test_studio_create_site_step_rejected_before_api_call(mock_client):
+    from notebooklm_tools.services.pipeline import _execute_step
+
+    with patch("notebooklm_tools.services.pipeline.studio_service") as mock_studio:
+        with pytest.raises(ValidationError, match="not supported in batch/pipeline"):
+            _execute_step(mock_client, "nb-1", "studio_create", {"artifact_type": "site"})
+        mock_studio.create_artifact.assert_not_called()
+    mock_client.create_site.assert_not_called()
+
+
+def test_pipeline_create_rejects_site_step_and_writes_nothing(pipelines_dir):
+    with pytest.raises(ValidationError, match="not supported in batch/pipeline"):
+        pipeline_create(
+            "site-pipe",
+            "desc",
+            [{"action": "studio_create", "params": {"artifact_type": "site"}}],
+        )
+    assert not (pipelines_dir / "site-pipe.yaml").exists()
+
+
+@patch("notebooklm_tools.services.pipeline.chat_service")
+@patch("notebooklm_tools.services.pipeline.studio_service")
+def test_run_rejects_variable_comic_step_before_any_step_runs(
+    mock_studio, mock_chat, mock_client, pipelines_dir
+):
+    """A saved pipeline whose $TYPE resolves to comic must not run its earlier steps."""
+    import yaml
+
+    pipeline_dir = pipelines_dir / "pipelines"
+    pipeline_dir.mkdir(parents=True, exist_ok=True)
+    (pipeline_dir / "query-then-type.yaml").write_text(
+        yaml.dump(
+            {
+                "name": "query-then-type",
+                "steps": [
+                    {"action": "notebook_query", "params": {"query": "x"}},
+                    {"action": "studio_create", "params": {"artifact_type": "$TYPE"}},
+                ],
+            }
+        )
+    )
+
+    with pytest.raises(ValidationError, match="not supported in batch/pipeline"):
+        pipeline_run(
+            mock_client, "nb-001", "query-then-type", variables={"TYPE": "comic"}, confirm=True
+        )
+    mock_chat.query.assert_not_called()
+    mock_studio.create_artifact.assert_not_called()

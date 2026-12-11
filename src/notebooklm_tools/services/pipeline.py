@@ -173,6 +173,10 @@ def _execute_step(
 
     elif action == "studio_create":
         artifact_type = params.get("artifact_type", "audio")
+        if artifact_type in ("comic", "site"):
+            raise ValidationError(
+                f"{artifact_type} creation is not supported in batch/pipeline; use studio_create with confirm.",
+            )
         return studio_service.create_artifact(
             client,
             notebook_id,
@@ -261,6 +265,21 @@ def pipeline_run(
 
     pipeline_def = _load_runnable_pipeline(pipeline_name)
     steps = pipeline_def["steps"]
+
+    # Reject unsupported Studio types up front (after variable substitution, so
+    # "$TYPE" resolving to comic/site is caught too) so a pipeline never stops
+    # half-way after earlier steps already ran, and the user is never asked to
+    # approve something that cannot run.
+    for step in steps:
+        if step.get("action", "") != "studio_create":
+            continue
+        artifact_type = _substitute_vars(step.get("params", {}), variables).get(
+            "artifact_type", "audio"
+        )
+        if artifact_type in ("comic", "site"):
+            raise ValidationError(
+                f"{artifact_type} creation is not supported in batch/pipeline; use studio_create with confirm.",
+            )
 
     # Scan every step up front so a destructive step later in the pipeline
     # cannot run after earlier steps already did their work.
@@ -428,6 +447,17 @@ def pipeline_create(
         if action not in VALID_ACTIONS:
             raise ValidationError(
                 f"Step {i + 1}: Unknown action '{action}'. Valid: {', '.join(sorted(VALID_ACTIONS))}",
+            )
+        params = step.get("params")
+        if (
+            action == "studio_create"
+            and isinstance(params, dict)
+            and params.get("artifact_type") in ("comic", "site")
+        ):
+            blocked_type = params.get("artifact_type")
+            raise ValidationError(
+                f"Step {i + 1}: {blocked_type} creation is not supported in batch/pipeline; "
+                "use studio_create with confirm.",
             )
 
     pipeline_def = {

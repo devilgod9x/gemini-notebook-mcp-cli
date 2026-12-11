@@ -25,6 +25,7 @@ nlm login profile delete <name>   # Delete a profile and its saved browser login
 nlm login profile forget-browser <name>  # Delete only the saved browser login (keeps credentials)
 nlm login profile rename <old> <new>  # Rename a profile
 nlm auth refresh                  # Non-interactive refresh (for schedulers)
+nlm auth refresh --http-only      # Validate HTTP-only refresh without a browser
 
 # External CDP provider (e.g., OpenClaw-managed browser)
 nlm login --provider openclaw --cdp-url http://127.0.0.1:18800
@@ -33,6 +34,9 @@ nlm login --provider openclaw --cdp-url http://127.0.0.1:18800
 For unattended machines, `nlm auth refresh` runs a headless-browser pass that
 makes Google reissue the short-lived cookies keeping a session alive — no
 interactive login. It exits non-zero on failure, so cron/launchd jobs can react.
+Use `--http-only` to force HTTP transport and save only after a valid API
+response. This mode cannot renew browser-dependent PSIDTS cookies or revive
+a fully expired login. Explicit refresh bypasses automatic recovery limits.
 
 `nlm login profile delete` removes the profile's credentials **and** its saved browser
 folder (`chrome-profiles/<name>`, `firefox-profiles/<name>`), which holds a long-lived,
@@ -106,6 +110,11 @@ nlm notebook query <id> "question" --json # Response includes the original quest
 
 ### Sources
 
+`nlm source list --json` and `nlm source get --json` include the original URL
+for web and YouTube sources. Use `source list --url` for an ID-to-URL list.
+The MCP `source_list_drive` and `source_get_content` responses currently omit
+this field; use the CLI when you need source URLs.
+
 ```bash
 nlm source list <notebook>                         # List sources
 nlm source add <notebook> --url "https://..."      # Add URL
@@ -162,8 +171,21 @@ nlm slides create <notebook> --confirm
 # Revise slides (creates new deck)
 nlm slides revise <artifact-id> --slide '1 Make the title larger' --confirm
 nlm slides revise <artifact-id> --slide '1 Fix title' --slide '3 Remove image' --confirm
+
+# Revise a comic (creates a new comic; page numbers start at 1)
+nlm comic revise <notebook-id> <comic-id> --page '2 Make it night time' --confirm
+nlm comic revise <notebook-id> <comic-id> --delete 4 --add '2 The seal waves' --confirm
+nlm comic revise <notebook-id> <comic-id> --order 3,1,2,4,5 --confirm
 nlm infographic create <notebook> --orientation landscape --style professional --confirm
-nlm data-table create <notebook> --description "Sales by region" --confirm
+
+# Comics (PDF; takes 2-15 minutes to generate)
+nlm comic create <notebook> --style watercolor --length medium --orientation portrait --confirm
+nlm comic create <notebook> --style fantasy --length one_page --focus "Time travel heist" --confirm
+
+# Interactive site / HTML web app (takes 2-5 minutes; cannot be edited in place)
+nlm site create <notebook> --focus "Detailed creative UX brief..." --confirm
+nlm create site <notebook> --focus "Detailed creative UX brief..." --language es --confirm
+nlm data-table create <notebook> "Sales by region" --confirm
 ```
 
 For Audio Overviews, Gemini Notebook (formerly Google NotebookLM) has been observed using the BCP-47 region
@@ -183,7 +205,13 @@ nlm download video <notebook> --id <artifact-id> --output video.mp4
 nlm download report <notebook> --id <artifact-id> --output report.md
 nlm download mind-map <notebook> --id <artifact-id> --output mindmap.json
 nlm download slide-deck <notebook> --id <artifact-id> --output slides.pdf
+nlm download slide-deck <notebook> --id <artifact-id> --format png --output slides_png
+nlm download slide-deck <notebook> --id <artifact-id> --format png --pages 1,3-5 --output slides_png
 nlm download infographic <notebook> --id <artifact-id> --output infographic.png
+nlm download comic <notebook> --id <artifact-id> --output comic.pdf
+nlm download comic <notebook> --id <artifact-id> --format png --output comic_pages
+nlm download comic <notebook> --id <artifact-id> --format png --pages 2 --output page2.png
+nlm download site <notebook> --id <artifact-id> --output app.html
 nlm download data-table <notebook> --id <artifact-id> --output data.csv
 
 # Interactive formats (quiz/flashcards)
@@ -194,6 +222,8 @@ nlm download flashcards <notebook> --id <artifact-id> --format markdown --output
 nlm download all <notebook> --output-dir ./exports
 nlm download all --all-notebooks --output-dir ./exports --skip-existing
 ```
+
+With `--skip-existing`, completed downloads never replace a destination that another download has already published. The default overwrite behavior is unchanged.
 
 Audio arrives as AAC in an MP4 container, so it needs a `.m4a` or `.mp4`
 suffix; `.mp3` and other mismatched extensions are rejected rather than

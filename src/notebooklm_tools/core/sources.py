@@ -20,6 +20,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Protocol, cast
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -47,6 +48,34 @@ def _drive_file_id(source_type: object, metadata: list[Any]) -> str | None:
     drive_metadata = _drive_file_metadata(metadata)
     drive_id = drive_metadata[0] if drive_metadata else None
     return drive_id if isinstance(drive_id, str) and drive_id else None
+
+
+def source_url_from_metadata(source_type: object, metadata: list[Any]) -> str | None:
+    """Return a verified HTTP(S) link from a source-type-specific metadata slot.
+
+    Web and URL-backed PDF sources have the URL at ``metadata[7][0]``; YouTube sources use
+    ``metadata[5][0]``. Other source types require independent field-shape
+    evidence before any string can be advertised as an original URL.
+    """
+    if source_type in (constants.SOURCE_TYPE_WEB_PAGE, constants.SOURCE_TYPE_PDF):
+        info = metadata[7] if len(metadata) > 7 else None
+    elif source_type == constants.SOURCE_TYPE_YOUTUBE:
+        info = metadata[5] if len(metadata) > 5 else None
+    else:
+        return None
+
+    if not isinstance(info, list) or not info or not isinstance(info[0], str):
+        return None
+    candidate = info[0].strip()
+    if not candidate or any(ord(char) <= 32 or ord(char) == 127 for char in candidate):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return None
+    return candidate
 
 
 def _resolve_source_type_name(source_type: object, metadata: list[Any]) -> str:
@@ -313,6 +342,26 @@ class SourceMixin(BaseClient):
         notebook_client = cast(_NotebookLookupProtocol, self)
         result = notebook_client.get_notebook(notebook_id)
 
+        if not isinstance(result, list) or not result:
+            raise RPCError("Could not read notebook sources: missing notebook response")
+        data = result[0] if isinstance(result[0], list) else result
+        if len(data) < 3 or not isinstance(data[2], str) or not data[2]:
+            raise RPCError("Could not read notebook sources: unexpected notebook response")
+        source_entries = data[1]
+        # Null is valid for an empty notebook. Field 17 contains notes, not sources.
+        if source_entries is not None and not isinstance(source_entries, list):
+            raise RPCError("Could not read notebook sources: unexpected source list")
+        for entry in source_entries or []:
+            if (
+                not isinstance(entry, list)
+                or len(entry) < 3
+                or not isinstance(entry[0], list)
+                or not entry[0]
+                or not isinstance(entry[0][0], str)
+                or not entry[0][0]
+            ):
+                raise RPCError("Could not read notebook sources: unexpected source entry")
+
         sources = []
         # The notebook data is wrapped in an outer array
         if result and isinstance(result, list) and len(result) >= 1:
@@ -351,12 +400,12 @@ class SourceMixin(BaseClient):
                             constants.SOURCE_TYPE_WORD_DOC,
                         )
 
-                        # Extract URL if available (position 7)
-                        url = None
-                        if isinstance(metadata, list) and len(metadata) > 7:
-                            url_info = metadata[7]
-                            if isinstance(url_info, list) and len(url_info) > 0:
-                                url = url_info[0]
+                        # Extract URL (position 7 for web, position 5 for YouTube)
+                        url = (
+                            source_url_from_metadata(source_type, metadata)
+                            if isinstance(metadata, list)
+                            else None
+                        )
 
                         # Extract processing status from src[3][1]
                         # 1=processing, 2=ready, 3=error/done(audio),
@@ -1096,11 +1145,9 @@ class SourceMixin(BaseClient):
                         type_code = metadata[4]
                         source_type = _resolve_source_type_name(type_code, metadata)
 
-                    # URL might be at position 7 for web sources
-                    if len(metadata) > 7 and isinstance(metadata[7], list):
-                        url_info = metadata[7]
-                        if len(url_info) > 0 and isinstance(url_info[0], str):
-                            url = url_info[0]
+                    url = source_url_from_metadata(
+                        metadata[4] if len(metadata) > 4 else None, metadata
+                    )
 
             # Extract content from result[3][0] - array of content blocks
             if len(result) > 3 and isinstance(result[3], list):

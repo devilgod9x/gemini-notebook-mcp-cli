@@ -4,8 +4,6 @@ from pathlib import Path
 
 import pytest
 
-from notebooklm_tools.core.cookie_rotation import DISABLE_ROTATE_COOKIES_ENV
-
 
 def _is_allowed_live_modification(rel_path: str) -> bool:
     """Check if a modified file in ~/.notebooklm-mcp-cli is on the live-written allowlist."""
@@ -17,9 +15,12 @@ def _is_allowed_live_modification(rel_path: str) -> bool:
     return bool(fnmatch.fnmatch(norm, "profiles/*/metadata.json"))
 
 
-def _snapshot_storage_dir(dir_path: Path) -> dict[str, float]:
-    """Record relative file paths and modification times (never file contents)."""
-    snapshot: dict[str, float] = {}
+StorageFingerprint = tuple[int, int]
+
+
+def _snapshot_storage_dir(dir_path: Path) -> dict[str, StorageFingerprint]:
+    """Record path fingerprints as (mtime_ns, size), never file contents."""
+    snapshot: dict[str, StorageFingerprint] = {}
     if not dir_path.exists():
         return snapshot
     for root, dirs, files in os.walk(dir_path):
@@ -27,18 +28,19 @@ def _snapshot_storage_dir(dir_path: Path) -> dict[str, float]:
         for f in files:
             p = Path(root) / f
             try:
-                rel = str(p.relative_to(dir_path))
-                snapshot[rel] = p.stat().st_mtime
+                rel = p.relative_to(dir_path).as_posix()
+                stat_result = p.stat()
+                snapshot[rel] = (stat_result.st_mtime_ns, stat_result.st_size)
             except (OSError, ValueError):
                 pass
     return snapshot
 
 
 def _check_tripwire_changes(
-    before_mcp_cli: dict[str, float],
-    after_mcp_cli: dict[str, float],
-    before_mcp: dict[str, float],
-    after_mcp: dict[str, float],
+    before_mcp_cli: dict[str, StorageFingerprint],
+    after_mcp_cli: dict[str, StorageFingerprint],
+    before_mcp: dict[str, StorageFingerprint],
+    after_mcp: dict[str, StorageFingerprint],
 ) -> tuple[list[str], list[str]]:
     """Compare snapshots and return (critical_failures, allowed_warnings)."""
     critical_failures: list[str] = []
@@ -81,15 +83,19 @@ def _check_tripwire_changes(
 
 
 def _evaluate_tripwire(
-    before_cli: dict[str, float],
-    after_cli: dict[str, float],
-    before_mcp: dict[str, float],
-    after_mcp: dict[str, float],
+    before_cli: dict[str, StorageFingerprint],
+    after_cli: dict[str, StorageFingerprint],
+    before_mcp: dict[str, StorageFingerprint],
+    after_mcp: dict[str, StorageFingerprint],
 ) -> tuple[list[str], list[str]]:
     """Evaluate snapshots against tripwire rules, print warnings, and fail on violations."""
     critical_failures, allowed_warnings = _check_tripwire_changes(
         before_cli, after_cli, before_mcp, after_mcp
     )
+
+    if os.environ.get("NLM_OFFLINE_STRICT") == "1":
+        critical_failures.extend(allowed_warnings)
+        allowed_warnings = []
 
     if allowed_warnings:
         print("\nStorage tripwire warning (live application files modified during run):")
@@ -107,7 +113,48 @@ def _evaluate_tripwire(
     return critical_failures, allowed_warnings
 
 
-_tripwire_key = pytest.StashKey[tuple[Path, Path, dict[str, float], dict[str, float]]]()
+_tripwire_key = pytest.StashKey[
+    tuple[Path, Path, dict[str, StorageFingerprint], dict[str, StorageFingerprint]]
+]()
+
+
+def _verify_strict_offline_environment() -> None:
+    """Fail before collection unless all inherited filesystem roots are synthetic."""
+    if os.environ.get("NLM_OFFLINE_STRICT") != "1":
+        return
+    # Even the string "0" is truthy to some legacy test selection code.
+    # Require these opt-in flags to be absent entirely in strict offline mode.
+    if os.environ.get("ALLOW_REAL_KEYSTORE"):
+        raise pytest.UsageError("Offline tests cannot access the real OS credential store")
+    if os.environ.get("NOTEBOOKLM_E2E"):
+        raise pytest.UsageError("Offline tests cannot enable live E2E authentication")
+    root_string = os.environ.get("NLM_TEST_ISOLATED_ROOT")
+    if not root_string:
+        raise pytest.UsageError("NLM_OFFLINE_STRICT requires NLM_TEST_ISOLATED_ROOT")
+    root = Path(root_string).resolve()
+    monitored = os.environ.get("NLM_OFFLINE_MONITORED_HOME")
+    if not monitored or not Path(monitored).is_absolute():
+        raise pytest.UsageError("NLM_OFFLINE_STRICT requires absolute NLM_OFFLINE_MONITORED_HOME")
+    monitored_home = Path(monitored).resolve()
+    if monitored_home.is_relative_to(root) or root.is_relative_to(monitored_home):
+        raise pytest.UsageError("Monitored real home and synthetic test root must be disjoint")
+    required = (
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "NOTEBOOKLM_MCP_CLI_PATH",
+    )
+    for name in required:
+        value = os.environ.get(name)
+        if not value or not Path(value).resolve().is_relative_to(root):
+            raise pytest.UsageError(f"Unsafe offline test environment: {name}")
 
 
 def pytest_configure(config):
@@ -116,11 +163,19 @@ def pytest_configure(config):
     Taken here (not in a session fixture) so writes triggered at import/collection
     time are caught too.
     """
-    if os.environ.get("NOTEBOOKLM_E2E") == "1":
+    _verify_strict_offline_environment()
+    if os.environ.get("NOTEBOOKLM_E2E") == "1" and os.environ.get("NLM_OFFLINE_STRICT") != "1":
         print("\nStorage tripwire: OFF (NOTEBOOKLM_E2E=1)")
         return
 
-    real_home_str = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+    # Strict mode must monitor the independently pinned real home, not the
+    # synthetic HOME/USERPROFILE used by subprocesses. The runner must capture
+    # NLM_OFFLINE_MONITORED_HOME *before* redirecting those variables.
+    real_home_str = (
+        os.environ["NLM_OFFLINE_MONITORED_HOME"]
+        if os.environ.get("NLM_OFFLINE_STRICT") == "1"
+        else os.environ.get("HOME") or os.environ.get("USERPROFILE")
+    )
     if not real_home_str:
         return
 
@@ -158,6 +213,16 @@ def pytest_sessionfinish(session, exitstatus):
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
+def pytest_runtest_setup(item):
+    """Prevent explicit live-account paths in the strict offline suite."""
+    if os.environ.get("NLM_OFFLINE_STRICT") != "1":
+        return
+    if item.get_closest_marker("real_os_store") or item.get_closest_marker("wizard_e2e"):
+        pytest.fail("Real OS credentials and setup-wizard tests are prohibited offline")
+    if item.get_closest_marker("e2e"):
+        pytest.fail("Authenticated E2E tests are prohibited offline")
+
+
 @pytest.fixture(autouse=True)
 def _isolate_home(monkeypatch, tmp_path_factory, request):
     """Isolate HOME and Path.home() for every test except real_os_store and explicit e2e."""
@@ -170,9 +235,24 @@ def _isolate_home(monkeypatch, tmp_path_factory, request):
     fake_home = tmp_path_factory.mktemp("fake_home")
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("USERPROFILE", str(fake_home))
-    # Linux tools resolve config/data/cache from XDG_* before HOME; keep them in the fake home too
-    for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
-        monkeypatch.delenv(var, raising=False)
+    # Subprocesses don't inherit the in-process Path.home monkeypatch.
+    # Redirect platform app-data and XDG locations before they can write auth.
+    for name, suffix in (
+        ("APPDATA", "AppData/Roaming"),
+        ("LOCALAPPDATA", "AppData/Local"),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_STATE_HOME", ".local/state"),
+        ("TEMP", "Temp"),
+        ("TMP", "Temp"),
+    ):
+        directory = fake_home / suffix
+        directory.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv(name, str(directory))
+    if os.name == "nt":
+        monkeypatch.setenv("HOMEDRIVE", fake_home.drive)
+        monkeypatch.setenv("HOMEPATH", str(fake_home)[len(fake_home.drive) :])
     monkeypatch.setattr(
         Path,
         "home",
@@ -226,6 +306,8 @@ def _disable_cookie_rotation(monkeypatch):
     the mock. Tests that exercise rotation itself re-enable it with
     monkeypatch.delenv.
     """
+    from notebooklm_tools.core.cookie_rotation import DISABLE_ROTATE_COOKIES_ENV
+
     monkeypatch.setenv(DISABLE_ROTATE_COOKIES_ENV, "1")
 
 

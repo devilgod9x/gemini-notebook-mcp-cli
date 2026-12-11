@@ -5,11 +5,8 @@ This module provides the ResearchMixin class which handles all research
 operations (web search, Drive search, and source discovery).
 """
 
-import time
-
 from . import constants
 from .base import BaseClient
-from .errors import RPCError
 
 
 class ResearchMixin(BaseClient):
@@ -73,8 +70,20 @@ class ResearchMixin(BaseClient):
         result = self._call_rpc(rpc_id, params, path=f"/notebook/{notebook_id}")
 
         if result and isinstance(result, list) and len(result) > 0:
-            task_id = result[0]
-            report_id = result[1] if len(result) > 1 else None
+            # Deep Research (QA9ei) returns [report_token, task_uuid], where
+            # result[1] is the task UUID returned by e3bVqc (poll_research) and
+            # accepted by LBwxtb (import_research_sources). Fast Research
+            # (Ljjv0c) returns [task_uuid, None].
+            if mode_lower == "deep":
+                if len(result) <= 1 or not isinstance(result[1], str) or not result[1].strip():
+                    return None
+                task_id = result[1].strip()
+                report_id = result[0]
+            else:
+                if not isinstance(result[0], str) or not result[0].strip():
+                    return None
+                task_id = result[0].strip()
+                report_id = result[1] if len(result) > 1 else None
 
             return {
                 "task_id": task_id,
@@ -367,40 +376,18 @@ class ResearchMixin(BaseClient):
 
         params = [None, [1], task_id, notebook_id, source_array]
 
-        # Snapshot existing source IDs before the import so we can detect
-        # newly-landed sources during reconciliation if the RPC returns an
-        # accepted-pending error (code 3 or 9).
-        try:
-            pre_sources = self.get_notebook_sources_with_types(notebook_id)
-            pre_ids: set[str] = {s["id"] for s in pre_sources if s.get("id")}
-        except Exception:
-            pre_ids = set()
-
-        try:
-            result = self._call_rpc(
-                self.RPC_IMPORT_RESEARCH, params, f"/notebook/{notebook_id}", timeout=timeout
-            )
-        except RPCError as e:
-            if e.error_code not in (3, 9):
-                raise
-            # Accepted-pending: check whether any new sources appeared.
-            result = None
-            for _attempt in range(3):
-                time.sleep(1.5)
-                try:
-                    post_sources = self.get_notebook_sources_with_types(notebook_id)
-                    new_sources = [
-                        s for s in post_sources if s.get("id") and s["id"] not in pre_ids
-                    ]
-                    if new_sources:
-                        return [
-                            {"id": s["id"], "title": s.get("title", "Untitled")}
-                            for s in new_sources
-                        ]
-                except Exception:
-                    pass
-            # Nothing landed after polling — surface the original error.
-            raise
+        # Import is non-idempotent. A code 3/9 response remains uncertain.
+        # Sources added by another operation cannot confirm this mutation.
+        # Disable ambiguous automatic retries and surface any provider error.
+        result = self._call_rpc(
+            self.RPC_IMPORT_RESEARCH,
+            params,
+            f"/notebook/{notebook_id}",
+            timeout=timeout,
+            _retry=True,
+            _deep_retry=True,
+            retry_server_errors=False,
+        )
 
         imported_sources = []
         if result and isinstance(result, list):

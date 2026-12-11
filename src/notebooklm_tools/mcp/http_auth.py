@@ -2,7 +2,8 @@
 
 Without it, any local process that can reach the port can call tools and act
 through the saved Google session. Set ``NOTEBOOKLM_MCP_AUTH_TOKEN`` to require
-``Authorization: Bearer <token>`` on every request. Off by default so existing
+``Authorization: Bearer <token>`` on every request except the ``/health`` and
+``/healthz`` liveness probes. Off by default so existing
 HTTP setups keep working.
 """
 
@@ -12,6 +13,12 @@ import os
 
 AUTH_TOKEN_ENV = "NOTEBOOKLM_MCP_AUTH_TOKEN"
 MIN_TOKEN_LENGTH = 16
+
+# Liveness probes stay reachable without a token so load balancers and
+# monitors keep working. The handler returns only static fields (status,
+# service name, version). Exact paths and read-only methods only.
+PUBLIC_HEALTH_PATHS = frozenset({"/health", "/healthz"})
+PUBLIC_HEALTH_METHODS = frozenset({"GET", "HEAD"})
 
 
 def get_auth_token() -> str | None:
@@ -48,8 +55,20 @@ class BearerTokenMiddleware:
                 return hmac.compare_digest(supplied.strip(), self._token)
         return False
 
+    @staticmethod
+    def _is_public_health_check(scope) -> bool:
+        return (
+            scope["type"] == "http"
+            and scope.get("path") in PUBLIC_HEALTH_PATHS
+            and scope.get("method", "").upper() in PUBLIC_HEALTH_METHODS
+        )
+
     async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] not in ("http", "websocket") or self._authorized(scope):
+        if (
+            scope["type"] not in ("http", "websocket")
+            or self._is_public_health_check(scope)
+            or self._authorized(scope)
+        ):
             await self.app(scope, receive, send)
             return
 

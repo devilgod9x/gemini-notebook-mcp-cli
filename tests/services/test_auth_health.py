@@ -22,6 +22,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import httpx
+import pytest
 
 from notebooklm_tools.core.auth import AuthManager
 from notebooklm_tools.services.auth import (
@@ -159,6 +160,31 @@ def _save_fake_profile(tmp_path, monkeypatch):
         },
         email="test@example.com",
     )
+
+
+@pytest.mark.parametrize(
+    "api_result, expected_status",
+    [
+        ((False, "ClientAuthenticationError: expired"), "stale"),
+        ((False, "network_error: ReadTimeout"), "unverified"),
+        ((True, None), "configured"),
+    ],
+)
+def test_public_homepage_does_not_prove_health(tmp_path, monkeypatch, api_result, expected_status):
+    _save_fake_profile(tmp_path, monkeypatch)
+    response = httpx.Response(
+        200,
+        request=httpx.Request("GET", "https://notebook.google.com/"),
+        text='{"FdrFJe":"123","cfb2h":"public"}',
+    )
+    with (
+        patch("notebooklm_tools.core.auth._fetch_notebooklm_homepage", return_value=response),
+        patch.object(AuthHealthChecker, "_probe_api", return_value=api_result),
+    ):
+        report = AuthHealthChecker().check(force=True)
+
+    assert report.status == expected_status
+    assert report.valid is (expected_status == "configured")
 
 
 class TestCheckEndToEnd:
@@ -370,6 +396,180 @@ class TestCredentialsAreUsable:
         assert usable is True
         assert status == "configured"
         assert detail is None
+
+    def test_force_configured_requires_api_confirmation(self, monkeypatch):
+        report = AuthHealthReport(
+            valid=True,
+            status="configured",
+            probes=[],
+            profile="default",
+            checked_at=0.0,
+        )
+        monkeypatch.setattr(
+            "notebooklm_tools.services.auth.get_auth_health_checker",
+            lambda profile=None: type("C", (), {"check": lambda self, **kw: report})(),
+        )
+        seen = []
+        monkeypatch.setattr(
+            "notebooklm_tools.services.auth.confirm_auth_via_api",
+            lambda **kw: seen.append(kw) or (True, None),
+        )
+        from notebooklm_tools.services.auth import credentials_are_usable
+
+        assert credentials_are_usable(force=True) == (True, "configured", None)
+        assert seen == [{"profile": "default"}]
+
+    def test_force_configured_rejects_rpc_auth_failure(self, monkeypatch):
+        report = AuthHealthReport(
+            valid=True,
+            status="configured",
+            probes=[],
+            profile="default",
+            checked_at=0.0,
+        )
+        monkeypatch.setattr(
+            "notebooklm_tools.services.auth.get_auth_health_checker",
+            lambda profile=None: type("C", (), {"check": lambda self, **kw: report})(),
+        )
+        monkeypatch.setattr(
+            "notebooklm_tools.services.auth.confirm_auth_via_api",
+            lambda **kw: (False, "ClientAuthenticationError: expired"),
+        )
+        from notebooklm_tools.services.auth import credentials_are_usable
+
+        usable, status, detail = credentials_are_usable(force=True)
+        assert usable is False
+        assert status == "stale"
+        assert detail == "ClientAuthenticationError: expired"
+
+    def test_force_configured_network_failure_is_unverified(self, monkeypatch):
+        report = AuthHealthReport(
+            valid=True,
+            status="configured",
+            probes=[],
+            profile="default",
+            checked_at=0.0,
+        )
+        monkeypatch.setattr(
+            "notebooklm_tools.services.auth.get_auth_health_checker",
+            lambda profile=None: type("C", (), {"check": lambda self, **kw: report})(),
+        )
+        monkeypatch.setattr(
+            "notebooklm_tools.services.auth.confirm_auth_via_api",
+            lambda **kw: (False, "network_error: ReadTimeout: slow"),
+        )
+        from notebooklm_tools.services.auth import credentials_are_usable
+
+        usable, status, detail = credentials_are_usable(force=True)
+        assert usable is False
+        assert status == "unverified"
+        assert detail.startswith("network_error:")
+
+    def test_force_configured_http_500_is_unverified(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import httpx
+
+        report = AuthHealthReport(
+            valid=True,
+            status="configured",
+            probes=[],
+            profile="default",
+            checked_at=0.0,
+        )
+        monkeypatch.setattr(
+            "notebooklm_tools.services.auth.get_auth_health_checker",
+            lambda profile=None: type("C", (), {"check": lambda self, **kw: report})(),
+        )
+
+        class Client500:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def list_notebooks(self):
+                req = httpx.Request("POST", "https://notebooklm.google.com/")
+                resp = httpx.Response(500, request=req)
+                raise httpx.HTTPStatusError("Server error", request=req, response=resp)
+
+        monkeypatch.setattr(
+            "notebooklm_tools.core.client.NotebookLMClient", lambda **kw: Client500()
+        )
+        monkeypatch.setattr(
+            "notebooklm_tools.core.auth.AuthManager.profile_exists", lambda self: True
+        )
+        monkeypatch.setattr(
+            "notebooklm_tools.core.auth.AuthManager.load_profile",
+            lambda self: SimpleNamespace(
+                cookies={"SID": "s"},
+                csrf_token="c",
+                session_id="1",
+                build_label="b",
+                base_host="",
+                name="default",
+            ),
+        )
+        from notebooklm_tools.services.auth import credentials_are_usable
+
+        usable, status, detail = credentials_are_usable(force=True)
+        assert usable is False
+        assert status == "unverified"
+        assert "500" in (detail or "")
+
+    def test_force_configured_http_429_is_unverified(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import httpx
+
+        report = AuthHealthReport(
+            valid=True,
+            status="configured",
+            probes=[],
+            profile="default",
+            checked_at=0.0,
+        )
+        monkeypatch.setattr(
+            "notebooklm_tools.services.auth.get_auth_health_checker",
+            lambda profile=None: type("C", (), {"check": lambda self, **kw: report})(),
+        )
+
+        class Client429:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def list_notebooks(self):
+                req = httpx.Request("POST", "https://notebooklm.google.com/")
+                resp = httpx.Response(429, request=req)
+                raise httpx.HTTPStatusError("Rate limit", request=req, response=resp)
+
+        monkeypatch.setattr(
+            "notebooklm_tools.core.client.NotebookLMClient", lambda **kw: Client429()
+        )
+        monkeypatch.setattr(
+            "notebooklm_tools.core.auth.AuthManager.profile_exists", lambda self: True
+        )
+        monkeypatch.setattr(
+            "notebooklm_tools.core.auth.AuthManager.load_profile",
+            lambda self: SimpleNamespace(
+                cookies={"SID": "s"},
+                csrf_token="c",
+                session_id="1",
+                build_label="b",
+                base_host="",
+                name="default",
+            ),
+        )
+        from notebooklm_tools.services.auth import credentials_are_usable
+
+        usable, status, detail = credentials_are_usable(force=True)
+        assert usable is False
+        assert status == "unverified"
+        assert "429" in (detail or "")
 
     def test_falls_back_to_api_when_health_checker_reports_stale(self, monkeypatch):
         report = AuthHealthReport(

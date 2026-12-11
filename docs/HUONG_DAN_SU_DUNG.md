@@ -248,7 +248,9 @@ notebooklm-mcp --transport http
 ```
 
 Token phai tu 16 ky tu tro len, neu ngan hon server tu choi khoi dong. Request
-thieu hoac sai token nhan ma `401`. Day khong phai ma hoa: tren duong ra khoi
+thieu hoac sai token nhan ma `401`. Rieng `/health` va `/healthz` (chi `GET`/`HEAD`)
+khong can token de cong cu giam sat van kiem tra duoc server; hai duong dan nay chi
+tra ve trang thai, ten dich vu va phien ban. Day khong phai ma hoa: tren duong ra khoi
 may ban van can HTTPS.
 
 > ⚠️ **Canh bao bao mat:** `notebooklm-mcp` **khong co co che xac thuc

@@ -197,3 +197,202 @@ def test_netscape_value_with_tabs():
         assert result == {"TAB_COOKIE": "value\twith\ttabs"}
     finally:
         Path(path).unlink(missing_ok=True)
+
+
+# --- Chrome "Copy as cURL" exports (issue #403) ---
+
+
+def _parse_cookie_text(text: str) -> dict[str, str]:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+        f.write(text)
+        path = f.name
+    try:
+        return parse_cookies_from_file(path)
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
+def test_parse_curl_inline_cookie_flag():
+    """Multiline Chrome export using -b 'name=value; ...' parses cleanly."""
+    content = (
+        "curl 'https://notebook.google.com/' \\\n"
+        "  -b 'SID=fake-sid; HSID=fake-hsid' \\\n"
+        "  -H 'accept: text/html'"
+    )
+    result = _parse_cookie_text(content)
+    assert result == {"SID": "fake-sid", "HSID": "fake-hsid"}
+
+
+def test_parse_curl_long_inline_cookie_flag():
+    """The long --cookie form parses the same as -b."""
+    content = "curl 'https://notebook.google.com/' --cookie 'SID=abc; HSID=def'"
+    assert _parse_cookie_text(content) == {"SID": "abc", "HSID": "def"}
+
+
+def test_parse_curl_cookie_flag_equals_form():
+    """--cookie=value is a valid cURL form."""
+    content = "curl 'https://notebook.google.com/' --cookie='SID=abc; HSID=def'"
+    assert _parse_cookie_text(content) == {"SID": "abc", "HSID": "def"}
+
+
+def test_parse_curl_cookie_file_reference_rejected():
+    """-b pointing at a file must fail with an actionable error."""
+    content = "curl 'https://notebook.google.com/' -b cookies.txt"
+    with pytest.raises(AuthenticationError, match="cURL input"):
+        _parse_cookie_text(content)
+
+
+def test_malformed_cookie_name_rejected():
+    """Unrecognized text must not become a garbage cookie key."""
+    content = "some pasted text -H 'accept: text/html'"
+    with pytest.raises(AuthenticationError, match="Could not parse cookies"):
+        _parse_cookie_text(content)
+
+
+def test_netscape_duplicate_name_prefers_google_domain(tmp_path):
+    """The .google.com value wins over another Google-owned domain, as in flatten_cookies."""
+    f = tmp_path / "cookies.txt"
+    f.write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".google.com\tTRUE\t/\tTRUE\t0\tSID\tgoogle-val\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tyoutube-val\n",
+        encoding="utf-8",
+    )
+    assert parse_cookies_from_file(f) == {"SID": "google-val"}
+
+
+def test_json_list_duplicate_name_prefers_google_domain(tmp_path):
+    f = tmp_path / "cookies.json"
+    f.write_text(
+        json.dumps(
+            [
+                {"name": "SID", "value": "google-val", "domain": ".google.com"},
+                {"name": "SID", "value": "youtube-val", "domain": ".youtube.com"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert parse_cookies_from_file(f) == {"SID": "google-val"}
+
+
+def test_netscape_google_domain_wins_when_listed_last(tmp_path):
+    """Order, #HttpOnly_ prefixes, domain case, and CRLF do not defeat the preference."""
+    f = tmp_path / "cookies.txt"
+    f.write_text(
+        ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tyoutube-val\r\n"
+        "#HttpOnly_.GOOGLE.COM\tTRUE\t/\tTRUE\t0\tSID\tgoogle-val\r\n",
+        encoding="utf-8",
+    )
+    assert parse_cookies_from_file(f) == {"SID": "google-val"}
+
+
+def test_json_list_google_domain_wins_when_listed_last(tmp_path):
+    f = tmp_path / "cookies.json"
+    f.write_text(
+        json.dumps(
+            [
+                {"name": "SID", "value": "youtube-val", "domain": ".youtube.com"},
+                {"name": "SID", "value": "google-val", "domain": ".google.com"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert parse_cookies_from_file(f) == {"SID": "google-val"}
+
+
+def test_non_google_duplicate_names_keep_last_value(tmp_path):
+    """Without a .google.com value, the established last-wins rule is unchanged."""
+    f = tmp_path / "cookies.txt"
+    f.write_text(
+        ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfirst-val\n"
+        ".google.com.vn\tTRUE\t/\tTRUE\t0\tSID\tsecond-val\n",
+        encoding="utf-8",
+    )
+    assert parse_cookies_from_file(f) == {"SID": "second-val"}
+
+
+# --- Cookie string files: comments and multiple lines ---
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# my cookies\nSID=abc; HSID=def; SSID=ghi",
+        "SID=abc; HSID=def; SSID=ghi\n# end of file",
+        "SID=abc; HSID=def;\n  # note\nSSID=ghi",
+        "SID=abc;\nHSID=def;\nSSID=ghi",
+        "SID=abc\nHSID=def\nSSID=ghi",
+        "# note\r\nCookie: SID=abc; HSID=def;\r\nSSID=ghi\r\n",
+        "# Example: curl -b 'SID=sample; HSID=sample'\nSID=abc; HSID=def; SSID=ghi",
+    ],
+)
+def test_cookie_string_file_skips_comments_and_reads_every_line(tmp_path, text):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_bytes(text.encode("utf-8"))
+    assert parse_cookies_from_file(cookie_file) == {"SID": "abc", "HSID": "def", "SSID": "ghi"}
+
+
+def test_cookie_string_file_keeps_hash_inside_a_value(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("SID=a#b; HSID=c", encoding="utf-8")
+    assert parse_cookies_from_file(cookie_file) == {"SID": "a#b", "HSID": "c"}
+
+
+@pytest.mark.parametrize(
+    "cookie_argument", ["-b '#probe=abc; SID=def'", "-H 'Cookie: #probe=abc; SID=def'"]
+)
+def test_curl_file_keeps_hash_at_start_of_cookie_name(tmp_path, cookie_argument):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(f"curl https://example.invalid {cookie_argument}", encoding="utf-8")
+    assert parse_cookies_from_file(cookie_file) == {"#probe": "abc", "SID": "def"}
+
+
+def test_cookie_string_file_with_only_comments_is_rejected(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("# nothing here\n", encoding="utf-8")
+    with pytest.raises(AuthenticationError):
+        parse_cookies_from_file(cookie_file)
+
+
+def _windows_curl(argument: str) -> str:
+    """Shape of Chrome's "Copy as cURL (cmd)" export, as DevTools writes it."""
+    return (
+        'curl ^"https://notebooklm.google.com/^" ^\n'
+        '  -H ^"accept: text/html^" ^\n'
+        f"  {argument} ^\n"
+        '  -H ^"user-agent: Mozilla/5.0 ^(Windows NT 10.0^)^"'
+    )
+
+
+def test_parse_windows_curl_inline_cookie_flag(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(_windows_curl('-b ^"SID=abc; HSID=def^"'), encoding="utf-8")
+    assert parse_cookies_from_file(cookie_file) == {"SID": "abc", "HSID": "def"}
+
+
+def test_parse_windows_curl_cookie_header(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(_windows_curl('-H ^"cookie: SID=abc; HSID=def^"'), encoding="utf-8")
+    assert parse_cookies_from_file(cookie_file) == {"SID": "abc", "HSID": "def"}
+
+
+def test_parse_windows_curl_unescapes_percent_and_quote(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(
+        _windows_curl('-b ^"SID=a^%^2Fb; HSID=x^"^"y^"'), encoding="utf-8", newline=""
+    )
+    assert parse_cookies_from_file(cookie_file) == {"SID": "a%2Fb", "HSID": 'x"y'}
+
+
+def test_parse_double_quoted_curl_preserves_trailing_caret(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text('curl "https://example.org/" -b "SID=abc^"', encoding="utf-8")
+    assert parse_cookies_from_file(cookie_file) == {"SID": "abc^"}
+
+
+def test_windows_curl_cookie_file_keeps_actionable_hint(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(_windows_curl('-b ^"cookies.txt^"'), encoding="utf-8")
+    with pytest.raises(AuthenticationError) as error:
+        parse_cookies_from_file(cookie_file)
+    assert "points at a cookie file" in error.value.hint

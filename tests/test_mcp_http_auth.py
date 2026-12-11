@@ -79,3 +79,46 @@ def test_real_mcp_app_enforces_token(monkeypatch):
         assert client.post("/mcp", json={}).status_code == 401
         authed = client.post("/mcp", json={}, headers={"Authorization": f"Bearer {TOKEN}"})
         assert authed.status_code != 401
+
+
+def _health_client() -> TestClient:
+    app = Starlette(
+        routes=[
+            Route("/mcp", lambda r: PlainTextResponse("ok"), methods=["GET", "POST"]),
+            Route("/health", lambda r: PlainTextResponse("ok"), methods=["GET", "HEAD", "POST"]),
+            Route("/healthz", lambda r: PlainTextResponse("ok"), methods=["GET", "HEAD"]),
+            Route("/health/", lambda r: PlainTextResponse("ok")),
+            Route("/healthz/x", lambda r: PlainTextResponse("ok")),
+        ]
+    )
+    app.add_middleware(BearerTokenMiddleware, token=TOKEN)
+    return TestClient(app)
+
+
+@pytest.mark.parametrize("path", ["/health", "/healthz"])
+def test_health_probes_do_not_need_token(path):
+    client = _health_client()
+    assert client.get(path).status_code == 200
+    assert client.head(path).status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/health/", "/healthz/x", "/mcp"])
+def test_other_paths_still_need_token(path):
+    assert _health_client().get(path, follow_redirects=False).status_code == 401
+
+
+def test_health_exemption_is_read_only():
+    assert _health_client().post("/health").status_code == 401
+
+
+def test_real_mcp_app_health_routes_skip_token(monkeypatch):
+    from notebooklm_tools.mcp.server import mcp
+
+    monkeypatch.setenv(AUTH_TOKEN_ENV, TOKEN)
+    app = mcp.http_app(path="/mcp", middleware=build_http_middleware())
+    with TestClient(app) as client:
+        for path in ("/health", "/healthz"):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            assert resp.json()["status"] == "healthy"
+        assert client.post("/mcp", json={}).status_code == 401

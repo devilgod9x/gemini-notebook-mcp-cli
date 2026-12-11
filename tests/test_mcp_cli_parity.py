@@ -1,6 +1,5 @@
 """Every CLI command maps to an MCP tool or is deliberately CLI-only."""
 
-import click
 import typer
 
 from notebooklm_tools.cli.main import app
@@ -33,6 +32,7 @@ MAPPING = {
     "chat configure": "chat_configure",
     "chat start": CLI_ONLY,
     "chats export": "chat_export",
+    "chats delete": "chat_delete",
     "chats get": "chat_get",
     "chats list": "chat_list",
     "chats to-note": "chat_save_to_note",
@@ -41,13 +41,16 @@ MAPPING = {
     "config show": CLI_ONLY,
     "configure chat": "chat_configure",
     "content source": "source_get_content",
+    "comic create": STUDIO,
     "create audio": STUDIO,
+    "create comic": STUDIO,
     "create data-table": STUDIO,
     "create flashcards": STUDIO,
     "create infographic": STUDIO,
     "create mindmap": STUDIO,
     "create quiz": STUDIO,
     "create report": STUDIO,
+    "create site": STUDIO,
     "create slides": STUDIO,
     "create video": STUDIO,
     "create notebook": "notebook_create",
@@ -65,6 +68,7 @@ MAPPING = {
         f"download {t}": "download_artifact"
         for t in (
             "audio",
+            "comic",
             "data-table",
             "file",
             "flashcards",
@@ -72,6 +76,7 @@ MAPPING = {
             "mind-map",
             "quiz",
             "report",
+            "site",
             "slide-deck",
             "video",
         )
@@ -124,6 +129,7 @@ MAPPING = {
     "rename source": "source_rename",
     "rename studio": "studio_status",
     "report create": STUDIO,
+    "site create": STUDIO,
     "report element create": "report",
     "report element create-batch": "report",
     "report elements": "report",
@@ -151,6 +157,7 @@ MAPPING = {
     },
     "slides create": STUDIO,
     "slides revise": "studio_revise",
+    "comic revise": "studio_revise",
     "source add": "source_add",
     "source content": "source_get_content",
     "source delete": "source_delete",
@@ -183,7 +190,8 @@ def _cli_commands() -> set[str]:
     out: set[str] = set()
 
     def walk(cmd, path):
-        if isinstance(cmd, click.Group):
+        # Typer 0.29+ bundles its own click, so click.Group no longer matches.
+        if hasattr(cmd, "commands"):
             if path and cmd.invoke_without_command and cmd.callback:
                 out.add(" ".join(path))
             for name, sub in cmd.commands.items():

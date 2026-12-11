@@ -1,11 +1,18 @@
 """Tests for services.downloads module."""
 
+import os
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from notebooklm_tools.core.errors import ArtifactDownloadError
+from notebooklm_tools.core.errors import (
+    ArtifactDownloadError,
+    ArtifactNotReadyError,
+    ClientAuthenticationError,
+)
 from notebooklm_tools.services.downloads import (
+    STREAMING_TYPES,
     VALID_ARTIFACT_TYPES,
     VALID_OUTPUT_FORMATS,
     download_all,
@@ -151,6 +158,16 @@ class TestDownloadSync:
         with pytest.raises(ServiceError, match="Failed to download"):
             download_sync(mock_client, "nb-1", "report", "/tmp/out")
 
+    def test_auth_error_surfaces_login_hint(self, mock_client):
+        mock_client.download_file.side_effect = ClientAuthenticationError(
+            "Download failed: Redirected to login page."
+        )
+        with pytest.raises(ServiceError) as exc_info:
+            download_sync(mock_client, "nb-1", "file", "/tmp/out.bin")
+        assert exc_info.value.debug_code == "auth_required"
+        assert "nlm login" in exc_info.value.user_message
+        assert "nlm login" in (exc_info.value.hint or "")
+
     def test_falsy_path_raises_service_error(self, mock_client):
         mock_client.download_report.return_value = None
         with pytest.raises(ServiceError, match="returned no path"):
@@ -224,6 +241,26 @@ class TestDownloadAsync:
         mock_client.download_audio = AsyncMock(side_effect=RuntimeError("fail"))
         with pytest.raises(ServiceError, match="Failed to download"):
             await download_async(mock_client, "nb-1", "audio", "/tmp/out")
+
+    @pytest.mark.asyncio
+    async def test_auth_error_surfaces_login_hint_without_waiting(self, mock_client):
+        mock_client.download_audio = AsyncMock(
+            side_effect=ClientAuthenticationError("Download failed: Redirected to login page.")
+        )
+        with pytest.raises(ServiceError) as exc_info:
+            await download_async(
+                mock_client,
+                "nb-1",
+                "audio",
+                "/tmp/out.m4a",
+                wait=True,
+                wait_timeout=10.0,
+                poll_interval=0.01,
+            )
+        assert exc_info.value.debug_code == "auth_required"
+        assert "nlm login" in exc_info.value.user_message
+        assert "nlm login" in (exc_info.value.hint or "")
+        mock_client.download_audio.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_audio_propagation_error_has_specific_user_message(self, mock_client):
@@ -433,10 +470,12 @@ def _artifact(**overrides):
 
 
 def _echo_path_sync(notebook_id, output_path, artifact_id=None, *args, **kwargs):
+    Path(output_path).write_text("downloaded", encoding="utf-8")
     return output_path
 
 
 async def _echo_path_async(notebook_id, output_path, artifact_id=None, *args, **kwargs):
+    Path(output_path).write_text("downloaded", encoding="utf-8")
     return output_path
 
 
@@ -589,7 +628,7 @@ class TestDownloadAll:
 
         result = await download_all(bulk_client, "nb-1", str(tmp_path))
 
-        names = sorted(item["path"].rsplit("/", 1)[-1] for item in result["items"])
+        names = sorted(Path(item["path"]).name for item in result["items"])
         assert names == ["same.xlsx", "same_2.xlsx"]
 
     @pytest.mark.asyncio
@@ -720,6 +759,184 @@ class TestDownloadAll:
         assert (nb_dir / "Existing.md").read_text(encoding="utf-8") == "old content"
 
     @pytest.mark.asyncio
+    async def test_skip_existing_preserves_concurrent_destination(
+        self, bulk_client, monkeypatch, tmp_path
+    ):
+        _patch_lookups(monkeypatch, [_artifact(type="report", title="Report")])
+        destination = tmp_path / "My Notebook" / "Report.md"
+
+        def competing_download(notebook_id, output_path, artifact_id):
+            Path(output_path).write_text("our bytes", encoding="utf-8")
+            destination.write_text("other writer", encoding="utf-8")
+            return output_path
+
+        bulk_client.download_report.side_effect = competing_download
+        result = await download_all(bulk_client, "nb-1", str(tmp_path), skip_existing=True)
+
+        assert result["downloaded"] == 0
+        assert result["failed"] == 0
+        assert result["skipped"][0]["reason"] == "already downloaded"
+        assert destination.read_text(encoding="utf-8") == "other writer"
+        assert list(destination.parent.iterdir()) == [destination]
+
+    @pytest.mark.parametrize("filename", ["analysis.md", "analysis.bin"])
+    @pytest.mark.asyncio
+    async def test_skip_existing_publishes_actual_viewer_pdf(
+        self, bulk_client, monkeypatch, tmp_path, filename
+    ):
+        _patch_lookups(
+            monkeypatch,
+            [_artifact(artifact_id="file-1", type="file", download_filename=filename)],
+        )
+
+        def download_viewer_pdf(notebook_id, output_path, artifact_id):
+            actual = Path(output_path).with_suffix(".pdf")
+            actual.write_bytes(b"%PDF-synthetic")
+            return str(actual)
+
+        bulk_client.download_file.side_effect = download_viewer_pdf
+        result = await download_all(bulk_client, "nb-1", str(tmp_path), skip_existing=True)
+
+        expected = tmp_path / "My Notebook" / "analysis.pdf"
+        assert result["downloaded"] == 1
+        assert result["failed"] == 0
+        assert result["skipped"] == []
+        assert result["items"][0]["path"] == str(expected)
+        assert expected.read_bytes() == b"%PDF-synthetic"
+        assert list(expected.parent.iterdir()) == [expected]
+
+    @pytest.mark.asyncio
+    async def test_skip_existing_preserves_actual_pdf_name_collision(
+        self, bulk_client, monkeypatch, tmp_path
+    ):
+        _patch_lookups(
+            monkeypatch,
+            [_artifact(artifact_id="file-1", type="file", download_filename="analysis.md")],
+        )
+        directory = tmp_path / "My Notebook"
+        directory.mkdir()
+        expected = directory / "analysis.pdf"
+        expected.write_text("other writer", encoding="utf-8")
+
+        def download_viewer_pdf(notebook_id, output_path, artifact_id):
+            actual = Path(output_path).with_suffix(".pdf")
+            actual.write_bytes(b"%PDF-synthetic")
+            return str(actual)
+
+        bulk_client.download_file.side_effect = download_viewer_pdf
+        result = await download_all(bulk_client, "nb-1", str(tmp_path), skip_existing=True)
+        assert result["downloaded"] == 0
+        assert result["failed"] == 0
+        assert len(result["skipped"]) == 1
+        assert expected.read_text(encoding="utf-8") == "other writer"
+        assert list(directory.iterdir()) == [expected]
+
+    @pytest.mark.asyncio
+    async def test_skip_existing_rejects_external_download_result(
+        self, bulk_client, monkeypatch, tmp_path
+    ):
+        _patch_lookups(
+            monkeypatch,
+            [_artifact(artifact_id="file-1", type="file", download_filename="analysis.md")],
+        )
+        outside = tmp_path / "unrelated.pdf"
+        outside.write_bytes(b"external bytes")
+        bulk_client.download_file.side_effect = lambda nb, output_path, artifact_id: str(outside)
+        result = await download_all(bulk_client, "nb-1", str(tmp_path), skip_existing=True)
+        assert result["downloaded"] == 0
+        assert result["failed"] == 1
+        assert outside.read_bytes() == b"external bytes"
+        assert list((tmp_path / "My Notebook").iterdir()) == []
+
+    @pytest.mark.parametrize("returned_path", ["relative", "missing"])
+    @pytest.mark.asyncio
+    async def test_skip_existing_rejects_invalid_staged_result(
+        self, bulk_client, monkeypatch, tmp_path, returned_path
+    ):
+        _patch_lookups(
+            monkeypatch,
+            [_artifact(artifact_id="file-1", type="file", download_filename="analysis.md")],
+        )
+
+        def bad_download(notebook_id, output_path, artifact_id):
+            if returned_path == "relative":
+                return "analysis.pdf"
+            return str(Path(output_path).with_suffix(".pdf"))
+
+        bulk_client.download_file.side_effect = bad_download
+        result = await download_all(bulk_client, "nb-1", str(tmp_path), skip_existing=True)
+        assert result["downloaded"] == 0
+        assert result["failed"] == 1
+        assert result["skipped"] == []
+        assert list((tmp_path / "My Notebook").iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_skip_existing_publication_permission_failure(
+        self, bulk_client, monkeypatch, tmp_path
+    ):
+        _patch_lookups(
+            monkeypatch,
+            [_artifact(artifact_id="file-1", type="file", download_filename="analysis.md")],
+        )
+        bulk_client.download_file.side_effect = _echo_path_sync
+
+        def denied(*args):
+            raise PermissionError("simulated publication denied")
+
+        monkeypatch.setattr(
+            "notebooklm_tools.services.downloads.os." + ("rename" if os.name == "nt" else "link"),
+            denied,
+        )
+        result = await download_all(bulk_client, "nb-1", str(tmp_path), skip_existing=True)
+        assert result["downloaded"] == 0
+        assert result["failed"] == 1
+        assert result["skipped"] == []
+        assert list((tmp_path / "My Notebook").iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_skip_existing_preserves_dangling_pdf_symlink(
+        self, bulk_client, monkeypatch, tmp_path
+    ):
+        if os.name == "nt":
+            pytest.skip("POSIX symlink publication test")
+        _patch_lookups(
+            monkeypatch,
+            [_artifact(artifact_id="file-1", type="file", download_filename="analysis.md")],
+        )
+        directory = tmp_path / "My Notebook"
+        directory.mkdir()
+        destination = directory / "analysis.pdf"
+        destination.symlink_to("missing-target.pdf")
+
+        def download_viewer_pdf(notebook_id, output_path, artifact_id):
+            actual = Path(output_path).with_suffix(".pdf")
+            actual.write_bytes(b"%PDF-synthetic")
+            return str(actual)
+
+        bulk_client.download_file.side_effect = download_viewer_pdf
+        result = await download_all(bulk_client, "nb-1", str(tmp_path), skip_existing=True)
+        assert result["downloaded"] == 0
+        assert result["failed"] == 0
+        assert len(result["skipped"]) == 1
+        assert destination.is_symlink()
+        assert not destination.exists()
+        assert list(directory.iterdir()) == [destination]
+
+    @pytest.mark.asyncio
+    async def test_skip_existing_cleans_failed_staging(self, bulk_client, monkeypatch, tmp_path):
+        _patch_lookups(monkeypatch, [_artifact(type="report", title="Report")])
+
+        def failed_download(notebook_id, output_path, artifact_id):
+            Path(output_path).write_text("partial", encoding="utf-8")
+            raise RuntimeError("transfer failed")
+
+        bulk_client.download_report.side_effect = failed_download
+        result = await download_all(bulk_client, "nb-1", str(tmp_path), skip_existing=True)
+        assert result["failed"] == 1
+        assert result["downloaded"] == 0
+        assert not list((tmp_path / "My Notebook").iterdir())
+
+    @pytest.mark.asyncio
     async def test_without_skip_existing_overwrites(self, bulk_client, monkeypatch, tmp_path):
         _patch_lookups(monkeypatch, [_artifact(artifact_id="a1", type="report", title="Existing")])
         nb_dir = tmp_path / "My Notebook"
@@ -812,3 +1029,278 @@ class TestDownloadAllNotebooks:
     async def test_invalid_type_raises_before_listing(self, bulk_client, tmp_path):
         with pytest.raises(ValidationError, match="Unknown artifact type"):
             await download_all_notebooks(bulk_client, str(tmp_path), artifact_types=["podcast"])
+
+
+class TestComicDownloadService:
+    def test_comic_is_streaming_pdf_type(self):
+        assert "comic" in VALID_ARTIFACT_TYPES
+        assert "comic" in STREAMING_TYPES
+        assert get_default_extension("comic") == "pdf"
+
+    async def test_dispatches_to_download_comic(self, mock_client):
+        mock_client.download_comic = AsyncMock(return_value="/tmp/comic.pdf")
+
+        result = await download_async(
+            mock_client, "nb-1", "comic", "/tmp/comic.pdf", artifact_id="c-1"
+        )
+
+        assert result == {"artifact_type": "comic", "path": "/tmp/comic.pdf"}
+        mock_client.download_comic.assert_awaited_once()
+        assert mock_client.download_comic.await_args.args == ("nb-1", "/tmp/comic.pdf", "c-1")
+
+    async def test_wait_retries_not_ready_then_succeeds(self, mock_client, monkeypatch):
+        mock_client.download_comic = AsyncMock(
+            side_effect=[ArtifactNotReadyError("comic"), "/tmp/comic.pdf"]
+        )
+        sleep = AsyncMock()
+        monkeypatch.setattr("notebooklm_tools.services.downloads.asyncio.sleep", sleep)
+
+        result = await download_async(
+            mock_client, "nb-1", "comic", "/tmp/comic.pdf", wait=True, poll_interval=0.25
+        )
+
+        assert result["path"] == "/tmp/comic.pdf"
+        assert mock_client.download_comic.await_count == 2
+        sleep.assert_awaited_once_with(0.25)
+
+    async def test_generation_failed_is_terminal_even_with_wait(self, mock_client, monkeypatch):
+        mock_client.download_comic = AsyncMock(
+            side_effect=ArtifactDownloadError("comic", details="generation failed")
+        )
+        sleep = AsyncMock()
+        monkeypatch.setattr("notebooklm_tools.services.downloads.asyncio.sleep", sleep)
+
+        with pytest.raises(ServiceError) as exc_info:
+            await download_async(mock_client, "nb-1", "comic", "/tmp/comic.pdf", wait=True)
+
+        assert exc_info.value.debug_code != "artifact_not_ready"
+        assert "generation failed" in exc_info.value.user_message
+        assert mock_client.download_comic.await_count == 1
+        sleep.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("artifact_type", "method"),
+        [
+            ("slide_deck", "download_slide_deck"),
+            ("infographic", "download_infographic"),
+            ("video", "download_video"),
+            ("comic", "download_comic"),
+            ("site", "download_site"),
+        ],
+    )
+    async def test_core_not_ready_maps_to_artifact_not_ready(
+        self, mock_client, artifact_type, method
+    ):
+        setattr(mock_client, method, AsyncMock(side_effect=ArtifactNotReadyError(artifact_type)))
+
+        with pytest.raises(ServiceError) as exc_info:
+            await download_async(mock_client, "nb-1", artifact_type, "/tmp/out.bin")
+
+        assert exc_info.value.debug_code == "artifact_not_ready"
+
+    async def test_download_site_routes_to_download_site_method(self, mock_client, tmp_path):
+        dest = str(tmp_path / "app.html")
+        mock_client.download_site = MagicMock(return_value=dest)
+
+        result = await download_async(mock_client, "nb-1", "site", dest, artifact_id="site-1")
+
+        mock_client.download_site.assert_called_once_with("nb-1", dest, "site-1")
+        assert result["artifact_type"] == "site"
+        assert result["path"] == dest
+
+    def test_download_sync_maps_not_ready_and_generation_failed(self, mock_client, tmp_path):
+        dest = str(tmp_path / "app.html")
+        mock_client.download_site = MagicMock(side_effect=ArtifactNotReadyError("site"))
+
+        with pytest.raises(ServiceError) as exc_not_ready:
+            download_sync(mock_client, "nb-1", "site", dest)
+        assert exc_not_ready.value.debug_code == "artifact_not_ready"
+        assert "not ready yet" in exc_not_ready.value.user_message
+
+        mock_client.download_site = MagicMock(
+            side_effect=ArtifactDownloadError("site", details="generation failed")
+        )
+        with pytest.raises(ServiceError) as exc_failed:
+            download_sync(mock_client, "nb-1", "site", dest)
+        assert exc_failed.value.debug_code is None
+        assert "generation failed" in exc_failed.value.user_message
+        assert exc_failed.value.hint
+
+    async def test_download_all_sanitizes_site_double_amp_and_html_extension(
+        self, mock_client, tmp_path
+    ):
+        mock_client.get_notebook.return_value = ["Demo Notebook"]
+        mock_client.poll_studio_status.return_value = [
+            {
+                "artifact_id": "site-1",
+                "type": "site",
+                "title": "Math & Brain Arcade",
+                "status": "completed",
+                "download_filename": "Math__amp__Brain_Arcade",
+            }
+        ]
+        mock_client.download_site = MagicMock(side_effect=lambda nb, out, aid: out)
+
+        result = await download_all(mock_client, "nb-1", output_dir=str(tmp_path))
+
+        assert result["downloaded"] == 1
+        saved = Path(result["items"][0]["path"])
+        assert saved.name == "Math_and_Brain_Arcade.html"
+
+
+class TestVisualPageDownloads:
+    def test_parse_page_selection_accepts_list_and_ranges(self):
+        from notebooklm_tools.services.downloads import parse_page_selection
+
+        assert parse_page_selection(None) is None
+        assert parse_page_selection([3, 1, 3]) == [3, 1]
+        assert parse_page_selection("2") == [2]
+        assert parse_page_selection("1, 3-5, 3") == [1, 3, 4, 5]
+
+    @pytest.mark.parametrize("bad", ["", "0", "-1", "5-2", "abc", "1,,2", [0], [True], []])
+    def test_parse_page_selection_rejects_invalid_values(self, bad):
+        from notebooklm_tools.services.downloads import parse_page_selection
+
+        with pytest.raises(ValidationError):
+            parse_page_selection(bad)
+
+    async def test_download_comic_png_dispatches_to_images_method(self, mock_client, tmp_path):
+        out_dir = str(tmp_path / "comic_pages")
+        mock_client.download_comic_images = AsyncMock(
+            return_value={
+                "path": out_dir,
+                "files": [f"{out_dir}/page_02.png"],
+                "page_count": 5,
+                "pages": [
+                    {
+                        "page": 2,
+                        "path": f"{out_dir}/page_02.png",
+                        "width": 2688,
+                        "height": 1512,
+                        "caption": "Page 2",
+                    }
+                ],
+            }
+        )
+
+        result = await download_async(
+            mock_client,
+            "nb-1",
+            "comic",
+            out_dir,
+            artifact_id="c-1",
+            comic_format="png",
+            pages="2",
+        )
+
+        assert result["artifact_type"] == "comic"
+        assert result["path"] == out_dir
+        assert result["files"] == [f"{out_dir}/page_02.png"]
+        assert result["page_count"] == 5
+        mock_client.download_comic_images.assert_awaited_once_with(
+            "nb-1",
+            out_dir,
+            "c-1",
+            pages=[2],
+            progress_callback=None,
+        )
+
+    async def test_download_slide_deck_png_dispatches_to_images_method(self, mock_client, tmp_path):
+        out_dir = str(tmp_path / "slides_png")
+        mock_client.download_slide_deck_images = AsyncMock(
+            return_value={
+                "path": out_dir,
+                "files": [f"{out_dir}/slide_01.png", f"{out_dir}/slide_03.png"],
+                "page_count": 10,
+                "pages": [],
+            }
+        )
+
+        result = await download_async(
+            mock_client,
+            "nb-1",
+            "slide_deck",
+            out_dir,
+            slide_deck_format="png",
+            pages=[1, 3],
+        )
+
+        assert result["files"] == [f"{out_dir}/slide_01.png", f"{out_dir}/slide_03.png"]
+        mock_client.download_slide_deck_images.assert_awaited_once_with(
+            "nb-1",
+            out_dir,
+            None,
+            pages=[1, 3],
+            progress_callback=None,
+        )
+
+    async def test_pages_rejected_for_non_png_format(self, mock_client, tmp_path):
+        with pytest.raises(ValidationError, match="format='png'"):
+            await download_async(
+                mock_client,
+                "nb-1",
+                "comic",
+                str(tmp_path / "comic.pdf"),
+                comic_format="pdf",
+                pages=[1],
+            )
+
+    async def test_out_of_range_page_maps_to_validation_error(self, mock_client, tmp_path):
+        mock_client.download_comic_images = AsyncMock(
+            side_effect=ValueError("Requested page 9 is out of range (1-5).")
+        )
+        with pytest.raises(ValidationError, match="out of range"):
+            await download_async(
+                mock_client,
+                "nb-1",
+                "comic",
+                str(tmp_path / "out"),
+                comic_format="png",
+                pages=[9],
+            )
+
+    async def test_download_all_supports_png_directories_and_skip_existing(
+        self, mock_client, tmp_path
+    ):
+        mock_client.get_notebook.return_value = ["Demo Notebook"]
+        mock_client.poll_studio_status.return_value = [
+            {
+                "artifact_id": "c-1",
+                "type": "comic",
+                "title": "My Comic",
+                "status": "completed",
+            }
+        ]
+
+        async def _fake_comic_images(nb, out, aid, pages=None, progress_callback=None):
+            d = Path(out)
+            d.mkdir(parents=True, exist_ok=True)
+            f = d / "page_01.png"
+            f.write_bytes(b"\x89PNG\r\n\x1a\n")
+            return {"path": str(d), "files": [str(f)], "page_count": 1, "pages": []}
+
+        mock_client.download_comic_images = AsyncMock(side_effect=_fake_comic_images)
+
+        first = await download_all(
+            mock_client,
+            "nb-1",
+            output_dir=str(tmp_path),
+            artifact_types=["comic"],
+            comic_format="png",
+            skip_existing=True,
+        )
+        assert first["downloaded"] == 1
+        saved_dir = Path(first["items"][0]["path"])
+        assert saved_dir.is_dir()
+        assert (saved_dir / "page_01.png").is_file()
+
+        second = await download_all(
+            mock_client,
+            "nb-1",
+            output_dir=str(tmp_path),
+            artifact_types=["comic"],
+            comic_format="png",
+            skip_existing=True,
+        )
+        assert second["downloaded"] == 0
+        assert second["skipped"][0]["reason"] == "already downloaded"

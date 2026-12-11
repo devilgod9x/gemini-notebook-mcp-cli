@@ -83,7 +83,7 @@ def test_select_auth_backend_passes_comet_preference_to_chromium_discovery():
 def test_get_chromium_path_selects_named_comet_on_macos():
     from notebooklm_tools.utils.cdp import _get_chromium_path
 
-    expected = "/Applications/Comet.app/Contents/MacOS/Comet"
+    expected = str(Path("/Applications") / "Comet.app/Contents/MacOS/Comet")
 
     def fake_exists(path: Path) -> bool:
         return str(path) == expected
@@ -390,3 +390,268 @@ def test_get_headers_defaults_host_when_unset(tmp_path, monkeypatch):
 
     assert headers["Origin"] == "https://notebooklm.google.com"
     assert headers["Referer"] == "https://notebooklm.google.com/"
+
+
+def test_headless_auth_forwards_diagnostic_mode_to_chromium(monkeypatch):
+    """Explicit refresh diagnostics must reach the Chromium backend."""
+    from notebooklm_tools.utils import auth_browser, cdp
+
+    calls = {}
+    monkeypatch.setattr(
+        auth_browser,
+        "_get_saved_browser_backend",
+        lambda _profile: "chromium_cdp",
+    )
+    monkeypatch.setattr(
+        auth_browser,
+        "select_auth_backend",
+        lambda: {"backend": "chromium_cdp", "browser": "Google Chrome"},
+    )
+
+    def fake_headless(
+        *,
+        timeout,
+        profile_name,
+        expected_revision,
+        force,
+        raise_on_error,
+    ):
+        calls.update(
+            profile_name=profile_name,
+            raise_on_error=raise_on_error,
+        )
+        return None
+
+    monkeypatch.setattr(cdp, "run_headless_auth", fake_headless)
+
+    result = auth_browser.run_headless_auth(
+        profile_name="work",
+        raise_on_error=True,
+    )
+
+    assert result is None
+    assert calls == {"profile_name": "work", "raise_on_error": True}
+
+
+def test_headless_auth_diagnostic_mode_preserves_backend_fallback(monkeypatch):
+    """A diagnostic failure in one backend must not block a later fallback."""
+    from notebooklm_tools.core.exceptions import AuthenticationError
+    from notebooklm_tools.utils import auth_browser, cdp, firefox
+
+    token = object()
+    calls = []
+    monkeypatch.setattr(
+        auth_browser,
+        "_get_saved_browser_backend",
+        lambda _profile: "firefox_profile",
+    )
+    monkeypatch.setattr(
+        auth_browser,
+        "select_auth_backend",
+        lambda: {"backend": "firefox_profile", "browser": "Firefox"},
+    )
+
+    def fail_firefox(**kwargs):
+        calls.append(("firefox", kwargs["raise_on_error"]))
+        raise AuthenticationError(message="Firefox profile unavailable")
+
+    def succeed_chromium(**kwargs):
+        calls.append(("chromium", kwargs["raise_on_error"]))
+        return token
+
+    monkeypatch.setattr(firefox, "run_headless_auth", fail_firefox)
+    monkeypatch.setattr(cdp, "run_headless_auth", succeed_chromium)
+
+    result = auth_browser.run_headless_auth(
+        profile_name="work",
+        raise_on_error=True,
+    )
+
+    assert result is token
+    assert calls == [("firefox", True), ("chromium", True)]
+
+
+def test_headless_auth_diagnostic_mode_reports_preferred_backend_failure(monkeypatch):
+    """A later fallback's failure must not hide the preferred backend's real error."""
+    import pytest
+
+    from notebooklm_tools.core.exceptions import AuthenticationError
+    from notebooklm_tools.utils import auth_browser, cdp, firefox
+
+    monkeypatch.setattr(auth_browser, "_get_saved_browser_backend", lambda _p: "firefox_profile")
+    monkeypatch.setattr(
+        auth_browser,
+        "select_auth_backend",
+        lambda: {"backend": "firefox_profile", "browser": "Firefox"},
+    )
+
+    def fail_firefox(**kwargs):
+        raise AuthenticationError(message="Firefox signed out")
+
+    def fail_chromium(**kwargs):
+        raise AuthenticationError(message="No saved browser profile is available")
+
+    monkeypatch.setattr(firefox, "run_headless_auth", fail_firefox)
+    monkeypatch.setattr(cdp, "run_headless_auth", fail_chromium)
+
+    with pytest.raises(AuthenticationError) as exc_info:
+        auth_browser.run_headless_auth(profile_name="work", raise_on_error=True)
+
+    assert exc_info.value.message == "Firefox signed out"
+
+
+def test_firefox_headless_auth_raises_when_profile_missing_in_diagnostic_mode(monkeypatch):
+    import pytest
+
+    from notebooklm_tools.core.exceptions import AuthenticationError
+    from notebooklm_tools.utils import firefox
+
+    monkeypatch.setattr("notebooklm_tools.utils.config.get_auth_storage_mode", lambda _p: "file")
+    monkeypatch.setattr(firefox, "has_firefox_profile", lambda _p: False)
+
+    assert firefox.run_headless_auth(profile_name="work") is None
+    with pytest.raises(AuthenticationError, match="No saved Firefox profile"):
+        firefox.run_headless_auth(profile_name="work", raise_on_error=True)
+
+
+def test_firefox_headless_auth_raises_when_cookies_invalid_in_diagnostic_mode(monkeypatch):
+    import pytest
+
+    from notebooklm_tools.core.exceptions import AuthenticationError
+    from notebooklm_tools.utils import firefox
+
+    monkeypatch.setattr("notebooklm_tools.utils.config.get_auth_storage_mode", lambda _p: "file")
+    monkeypatch.setattr(firefox, "has_firefox_profile", lambda _p: True)
+    monkeypatch.setattr(firefox, "get_firefox_profile_dir", lambda _p: Path("."))
+    monkeypatch.setattr(firefox, "_read_google_cookies", lambda _d: [])
+    monkeypatch.setattr("notebooklm_tools.core.auth.validate_cookies", lambda _c: False)
+
+    assert firefox.run_headless_auth(profile_name="work") is None
+    with pytest.raises(AuthenticationError, match="required NotebookLM cookies"):
+        firefox.run_headless_auth(profile_name="work", raise_on_error=True)
+
+
+def test_firefox_read_google_cookies_closes_sqlite_connections_and_releases_file(
+    tmp_path, monkeypatch
+):
+    import shutil
+    import sqlite3
+
+    import pytest
+
+    from notebooklm_tools.utils import firefox
+
+    profile_dir = tmp_path / "firefox-profile"
+    profile_dir.mkdir()
+    cookie_db = profile_dir / "cookies.sqlite"
+    seed = sqlite3.connect(cookie_db)
+    try:
+        seed.execute(
+            "CREATE TABLE moz_cookies ("
+            "name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER"
+            ")"
+        )
+        seed.execute(
+            "INSERT INTO moz_cookies VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("SID", "sid-val", ".google.com", "/", 9999999999, 1, 1),
+        )
+        seed.execute(
+            "INSERT INTO moz_cookies VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("OTHER", "other-val", ".example.com", "/", 9999999999, 1, 0),
+        )
+        seed.commit()
+    finally:
+        seed.close()
+
+    real_connect = sqlite3.connect
+    opened: list[sqlite3.Connection] = []
+
+    def tracking_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(firefox.sqlite3, "connect", tracking_connect)
+
+    try:
+        cookies = firefox._read_google_cookies(profile_dir)
+        assert len(cookies) == 1
+        assert cookies[0]["name"] == "SID"
+        assert len(opened) == 2
+
+        for conn in opened:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                conn.execute("SELECT 1")
+
+        # On Windows an unclosed handle to cookies.sqlite blocks profile cleanup.
+        shutil.rmtree(profile_dir)
+        assert not profile_dir.exists()
+    finally:
+        for conn in opened:
+            conn.close()
+
+
+def test_firefox_read_google_cookies_closes_sqlite_connections_on_error(tmp_path, monkeypatch):
+    import sqlite3
+
+    import pytest
+
+    from notebooklm_tools.utils import firefox
+
+    profile_dir = tmp_path / "firefox-bad-db"
+    profile_dir.mkdir()
+    cookie_db = profile_dir / "cookies.sqlite"
+    seed = sqlite3.connect(cookie_db)
+    seed.close()
+
+    real_connect = sqlite3.connect
+    opened: list[sqlite3.Connection] = []
+
+    def tracking_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(firefox.sqlite3, "connect", tracking_connect)
+
+    try:
+        assert firefox._read_google_cookies(profile_dir) == []
+        assert len(opened) == 2
+        for conn in opened:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                conn.execute("SELECT 1")
+    finally:
+        for conn in opened:
+            conn.close()
+
+
+def test_launch_firefox_uses_devnull_instead_of_unread_pipes(tmp_path, monkeypatch):
+    import subprocess
+    from unittest.mock import MagicMock
+
+    from notebooklm_tools.utils import firefox
+
+    popen_mock = MagicMock()
+    monkeypatch.setattr(firefox.subprocess, "Popen", popen_mock)
+
+    firefox._launch_firefox("/usr/bin/firefox", tmp_path)
+
+    _, kwargs = popen_mock.call_args
+    assert kwargs["stdout"] == subprocess.DEVNULL
+    assert kwargs["stderr"] == subprocess.DEVNULL
+
+
+def test_terminate_firefox_process_reaps_after_kill():
+    import subprocess
+    from unittest.mock import MagicMock
+
+    from notebooklm_tools.utils import firefox
+
+    proc = MagicMock()
+    proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="firefox", timeout=5), 0]
+
+    firefox._terminate_process(proc)
+
+    proc.terminate.assert_called_once()
+    proc.kill.assert_called_once()
+    assert proc.wait.call_count == 2

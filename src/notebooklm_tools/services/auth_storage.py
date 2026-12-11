@@ -1025,7 +1025,9 @@ def harden_storage_permissions(dry_run: bool = False) -> StorageHardenResult:
     normally just inherits the user profile's ACL. This removes inherited access
     and grants full control only to the current user and Local System (kept so
     antivirus and backup services keep working). Sub-folders and files created
-    afterwards inherit it. Other platforms enforce owner-only modes already, so
+    afterwards inherit it. Explicit (non-inherited) grants that another account
+    already has directly on the folder are not removed; check with
+    ``icacls <folder>`` afterwards. Other platforms enforce owner-only modes already, so
     this does nothing there.
 
     Args:
@@ -1066,3 +1068,19 @@ def harden_storage_permissions(dry_run: bool = False) -> StorageHardenResult:
             user_message=f"icacls could not change the permissions: {detail}",
         )
     return StorageHardenResult(supported=True, path=str(storage), command=command, applied=True)
+
+
+# ---------------------------------------------------------------------------
+# Re-exports from `core.credential_store` for `cli/` and `mcp/` (layering shim).
+# ---------------------------------------------------------------------------
+
+_CREDENTIAL_SYMBOLS = frozenset({"CredentialStore", "get_backend_factory", "get_envelope_revision"})
+
+
+def __getattr__(name: str):
+    """PEP 562 lazy re-export of credential store symbols from `core`."""
+    if name in _CREDENTIAL_SYMBOLS:
+        from notebooklm_tools.core import credential_store as _core_credential_store
+
+        return getattr(_core_credential_store, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

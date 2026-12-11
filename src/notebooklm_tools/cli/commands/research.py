@@ -4,10 +4,10 @@ import typer
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from notebooklm_tools.cli.utils import get_client, handle_error, make_console
-from notebooklm_tools.core.alias import get_alias_manager
-from notebooklm_tools.core.exceptions import NLMError
-from notebooklm_tools.services import ServiceError
+from notebooklm_tools.services import ServiceError, ValidationError
 from notebooklm_tools.services import research as research_service
+from notebooklm_tools.services.aliases import get_alias_manager
+from notebooklm_tools.services.errors import NLMError
 
 console = make_console()
 app = typer.Typer(
@@ -148,28 +148,25 @@ def start_research(
                         task_id=result["task_id"],
                         poll_interval=30,
                         max_wait=900,
+                        auto_import=True,
                     )
 
             _display_research_status(poll_res, compact=True)
 
             if poll_res["status"] == "completed":
-                console.print("\n[dim]Importing discovered sources...[/dim]")
-                with get_client(profile) as import_client:
-                    import_res = research_service.import_research(
-                        import_client, notebook_id, poll_res["task_id"]
+                if poll_res.get("import_state") == "confirmed":
+                    console.print("[green]Automatic source import confirmed.[/green]")
+                else:
+                    console.print(
+                        "[yellow]Automatic import unconfirmed or blocked. "
+                        "Reconcile existing sources before any manual retry.[/yellow]"
                     )
-                console.print(f"[green]✓[/green] {import_res['message']}")
-                for src in import_res.get("imported_sources", []):
-                    title = (
-                        src.get("title", "Unknown")
-                        if isinstance(src, dict)
-                        else getattr(src, "title", "Unknown")
-                    )
-                    console.print(f"  • {title}")
+                    raise typer.Exit(1)
             else:
                 console.print(
                     "[yellow]Warning:[/yellow] Could not auto-import. Research may have timed out or failed."
                 )
+                raise typer.Exit(1)
         else:
             estimate = "~30 seconds" if mode == "fast" else "~5 minutes"
             console.print(f"\n[dim]Estimated time: {estimate}[/dim]")
@@ -190,11 +187,13 @@ def check_status(
     poll_interval: int = typer.Option(
         30,
         "--poll-interval",
+        min=1,
         help="Seconds between status checks",
     ),
     max_wait: int = typer.Option(
         300,
         "--max-wait",
+        min=0,
         help="Maximum seconds to wait (0 for single check)",
     ),
     profile: str | None = typer.Option(None, "--profile", "-p", help="Profile to use"),
@@ -206,9 +205,16 @@ def check_status(
     Use --max-wait 0 for a single status check.
     """
     try:
+        if poll_interval < 1:
+            raise ValidationError("poll_interval must be at least 1 second.")
+        if max_wait < 0:
+            raise ValidationError("max_wait must be 0 or greater.")
+        if task_id is not None and not task_id.strip():
+            raise ValidationError("task_id must be a non-empty string when provided.")
+
         notebook_id = get_alias_manager().resolve(notebook_id)
-        if task_id:
-            task_id = get_alias_manager().resolve(task_id)
+        if task_id is not None:
+            task_id = task_id.strip()
 
         # Polling loop is a CLI-only presentation concern (progress spinners)
         if max_wait > 0:
@@ -221,19 +227,21 @@ def check_status(
 
                 import time
 
-                elapsed = 0
+                deadline = time.monotonic() + max_wait
                 with get_client(profile) as client:
-                    while elapsed < max_wait:
+                    while True:
                         result = research_service.poll_research(
                             client,
                             notebook_id,
                             task_id=task_id,
                             compact=compact,
                         )
-                        if result["status"] == "completed":
+                        if result["status"] != "in_progress":
                             break
-                        time.sleep(poll_interval)
-                        elapsed += poll_interval
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        time.sleep(min(poll_interval, remaining))
         else:
             with get_client(profile) as client:
                 result = research_service.poll_research(
@@ -299,10 +307,19 @@ def _display_research_status(result: dict, compact: bool) -> None:
                 console.print(f"      [dim]{url}[/dim]")
 
     if status == "completed":
-        nb_id = result.get("notebook_id", "")
-        console.print(
-            f"\n[dim]Run 'nlm research import {nb_id} <task-id>' to import sources.[/dim]"
-        )
+        import_state = result.get("import_state")
+        if import_state == "confirmed":
+            console.print("\n[green]Automatic source import already confirmed.[/green]")
+        elif import_state in {"unconfirmed", "guard_unavailable"}:
+            console.print(
+                "\n[yellow]Automatic import unconfirmed or blocked. "
+                "Reconcile existing notebook sources before any manual retry.[/yellow]"
+            )
+        else:
+            nb_id = result.get("notebook_id", "")
+            console.print(
+                f"\n[dim]Run 'nlm research import {nb_id} <task-id>' to import sources.[/dim]"
+            )
 
 
 @app.command("import")
@@ -343,6 +360,14 @@ def import_research(
 
         notebook_id = get_alias_manager().resolve(notebook_id)
 
+        if task_id is not None:
+            task_id = task_id.strip()
+            if not task_id:
+                raise ValidationError(
+                    "task_id cannot be empty",
+                    user_message="Task ID cannot be blank.",
+                )
+
         with get_client(profile) as client:
             # Auto-detect task ID if not provided (CLI-only UX convenience)
             if not task_id:
@@ -365,8 +390,6 @@ def import_research(
                     raise typer.Exit(1)
 
                 console.print(f"[dim]Using task: {task_id}[/dim]")
-            else:
-                task_id = get_alias_manager().resolve(task_id)
 
             result = research_service.import_research(
                 client,

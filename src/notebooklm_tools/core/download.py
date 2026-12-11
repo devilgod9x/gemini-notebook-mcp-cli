@@ -5,14 +5,17 @@ import asyncio
 import csv
 import html as html_module
 import json
+import os
 import re
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
+from . import constants
 from .base import BaseClient, logger
 from .errors import (
     ArtifactDownloadError,
@@ -25,6 +28,49 @@ from .errors import (
 )
 from .studio import render_interactive_report_markdown
 from .utils import is_mind_map_json
+
+_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+
+def _detect_image_extension(header: bytes) -> str | None:
+    """Return canonical image extension from magic bytes, or None if not an image."""
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def _create_download_temp_path(output_file: Path) -> Path:
+    """Reserve a unique same-directory temp file for one download transfer."""
+    # Not tempfile.mkstemp: it forces 0600, which the final file would inherit.
+    # O_EXCL still guarantees a unique file; 0o666 lets the umask decide the mode.
+    temp_path = output_file.parent / f".nlm-download-{uuid.uuid4().hex}.tmp"
+    os.close(os.open(temp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
+    return temp_path
+
+
+def flashcard_text(side: Any) -> str:
+    """Plain text of one flashcard side.
+
+    Older decks store a string. Decks generated since December 2026 store
+    ``{"flashcardContentBlock": [{"type": "text", "content": "..."}, ...]}``.
+    Non-text blocks are kept as ``[type: content]`` so nothing is dropped silently.
+    """
+    if isinstance(side, str):
+        return side
+    blocks = side.get("flashcardContentBlock") if isinstance(side, dict) else None
+    if not isinstance(blocks, list):
+        return "" if side is None else json.dumps(side, ensure_ascii=False)
+    parts = []
+    for block in blocks:
+        kind, content = block.get("type"), block.get("content")
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False)
+        parts.append(content if kind == "text" else f"[{kind}: {content}]")
+    return "\n".join(parts)
 
 
 class DownloadMixin(BaseClient):
@@ -124,6 +170,30 @@ class DownloadMixin(BaseClient):
             and final.path.startswith(("/notebooklm/", "/rd-notebooklm/"))
         )
 
+    @staticmethod
+    def _is_html_login_redirect(first_chunk: bytes, final_url: str = "") -> bool:
+        """Return True when an HTML response chunk looks like a Google login redirect."""
+        if final_url:
+            parsed_host = (urlparse(final_url).hostname or "").lower()
+            if parsed_host == "accounts.google.com" or parsed_host.endswith(".accounts.google.com"):
+                return True
+        lower = first_chunk.lower()
+        if (
+            b"accounts.google.com/servicelogin" in lower
+            or b"accounts.google.com/v3/signin" in lower
+            or b"accounts.google.com/signin" in lower
+            or b"signin/identifier" in lower
+            or b"sign in - google accounts" in lower
+            or b"sign in to google" in lower
+        ):
+            return True
+        return bool(
+            re.search(
+                b"<title[^>]*>\\s*sign in(?:\\s*(?:[-|]|\xe2\x80\x93|\xe2\x80\x94).*google.*)?\\s*</title>",
+                lower,
+            )
+        )
+
     async def _download_url(
         self,
         url: str,
@@ -155,9 +225,6 @@ class DownloadMixin(BaseClient):
         """
         output_file = Path(output_path)
         output_file.parent.mkdir(parents=True, exist_ok=True)
-
-        # Use temp file to prevent corrupted partial downloads
-        temp_file = output_file.with_suffix(output_file.suffix + ".tmp")
 
         # Build headers with auth cookies
         base_headers = getattr(
@@ -193,6 +260,7 @@ class DownloadMixin(BaseClient):
         # Per-chunk timeouts: 10s connect, 30s per chunk read/write
         # This allows large files to download without timeout while detecting stalls
         timeout = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)
+        temp_file = _create_download_temp_path(output_file)
 
         try:
             async with (
@@ -216,9 +284,8 @@ class DownloadMixin(BaseClient):
                         first_chunk = chunk
                         break
 
-                    if (
-                        b"<!doctype html>" in first_chunk.lower()
-                        or b"sign in" in first_chunk.lower()
+                    if self._is_html_login_redirect(
+                        first_chunk, str(getattr(response, "url", "") or "")
                     ):
                         raise AuthenticationError(
                             "Download failed: Redirected to login page. "
@@ -252,9 +319,11 @@ class DownloadMixin(BaseClient):
                                 progress_callback(bytes_downloaded, total_bytes)
 
             # Move temp file to final location only on success
-            temp_file.rename(output_file)
+            os.replace(temp_file, output_file)
             return str(output_file)
 
+        except AuthenticationError:
+            raise
         except httpx.HTTPError as e:
             # Clean up temp file on failure
             if temp_file.exists():
@@ -269,12 +338,14 @@ class DownloadMixin(BaseClient):
             raise ArtifactDownloadError(
                 "file", details=f"Failed to download from {url[:50]}...: {str(e)}"
             ) from e
+        finally:
+            # Also covers cancellation/Ctrl-C, which skip the except blocks above.
+            temp_file.unlink(missing_ok=True)
 
     def _download_url_sync(self, url: str, output_path: str) -> str:
         """Stream a binary artifact URL synchronously to a local file."""
         output_file = Path(output_path)
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        temp_file = output_file.with_suffix(output_file.suffix + ".tmp")
 
         base_headers = getattr(
             self,
@@ -295,6 +366,7 @@ class DownloadMixin(BaseClient):
             cookies.delete("__Secure-OSID", domain=domain)
 
         timeout = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)
+        temp_file = _create_download_temp_path(output_file)
         try:
             with (
                 httpx.Client(
@@ -303,12 +375,31 @@ class DownloadMixin(BaseClient):
                 client.stream("GET", url) as response,
             ):
                 response.raise_for_status()
-                with open(temp_file, "wb") as output:
-                    for chunk in response.iter_bytes(chunk_size=65536):
-                        output.write(chunk)
+                content_type = response.headers.get("content-type", "").lower()
+                if "text/html" in content_type:
+                    chunks = response.iter_bytes(chunk_size=8192)
+                    first_chunk = next(chunks, b"")
+                    if self._is_html_login_redirect(
+                        first_chunk, str(getattr(response, "url", "") or "")
+                    ):
+                        raise AuthenticationError(
+                            "Download failed: Redirected to login page. "
+                            "Run 'nlm login' to refresh credentials."
+                        )
+                    with open(temp_file, "wb") as output:
+                        if first_chunk:
+                            output.write(first_chunk)
+                        for chunk in chunks:
+                            output.write(chunk)
+                else:
+                    with open(temp_file, "wb") as output:
+                        for chunk in response.iter_bytes(chunk_size=65536):
+                            output.write(chunk)
 
-            temp_file.rename(output_file)
+            os.replace(temp_file, output_file)
             return str(output_file)
+        except AuthenticationError:
+            raise
         except httpx.HTTPError as e:
             if temp_file.exists():
                 temp_file.unlink()
@@ -321,6 +412,8 @@ class DownloadMixin(BaseClient):
             raise ArtifactDownloadError(
                 "file", details=f"Failed to download from {url[:50]}...: {e}"
             ) from e
+        finally:
+            temp_file.unlink(missing_ok=True)
 
     def _list_raw(self, notebook_id: str) -> list[Any]:
         """Get raw artifact list for parsing download URLs."""
@@ -610,6 +703,233 @@ class DownloadMixin(BaseClient):
         except (IndexError, TypeError, AttributeError) as e:
             raise ArtifactParseError("infographic", details=str(e)) from e
 
+    def _select_slide_deck_target(
+        self,
+        notebook_id: str,
+        artifact_id: str | None = None,
+    ) -> list[Any]:
+        """Select a completed slide deck artifact payload."""
+        artifacts = self._list_raw(notebook_id)
+        decks = [
+            a
+            for a in artifacts
+            if isinstance(a, list) and len(a) > 5 and a[2] == self.STUDIO_TYPE_SLIDE_DECK
+        ]
+
+        if artifact_id:
+            target = next((a for a in decks if a[0] == artifact_id), None)
+            if target is None:
+                raise ArtifactNotReadyError("slide_deck", artifact_id)
+            if target[4] == 4:
+                raise ArtifactDownloadError("slide_deck", details="generation failed")
+            if target[4] != 3:
+                raise ArtifactNotReadyError("slide_deck", artifact_id)
+            return target
+
+        completed = [a for a in decks if a[4] == 3]
+        if completed:
+            return completed[0]
+        if any(a[4] == 4 for a in decks):
+            raise ArtifactDownloadError("slide_deck", details="generation failed")
+        raise ArtifactNotReadyError("slide_deck")
+
+    def _select_comic_target(
+        self,
+        notebook_id: str,
+        artifact_id: str | None = None,
+    ) -> list[Any]:
+        """Select a completed comic artifact payload."""
+        artifacts = self._list_raw(notebook_id)
+        comics = [
+            a
+            for a in artifacts
+            if isinstance(a, list) and len(a) > 5 and a[2] == self.STUDIO_TYPE_COMIC
+        ]
+
+        if artifact_id:
+            target = next((a for a in comics if a[0] == artifact_id), None)
+            if target is None:
+                raise ArtifactNotReadyError("comic", artifact_id)
+            if target[4] == 4:
+                raise ArtifactDownloadError("comic", details="generation failed")
+            if target[4] != 3:
+                raise ArtifactNotReadyError("comic", artifact_id)
+            return target
+
+        completed = [a for a in comics if a[4] == 3]
+        if completed:
+            return completed[0]
+        if any(a[4] == 4 for a in comics):
+            raise ArtifactDownloadError("comic", details="generation failed")
+        raise ArtifactNotReadyError("comic")
+
+    @staticmethod
+    def _extract_visual_pages(payload: Any, artifact_type: str) -> list[dict[str, Any]]:
+        """Extract per-page image metadata from a comic ([38]) or slide deck ([16]) payload.
+
+        Both layouts store pages at ``payload[2]`` as:
+          ``[[[image_url, width, height], caption, panel_or_slide_text], ...]``
+        """
+        if not isinstance(payload, list) or len(payload) <= 2 or not isinstance(payload[2], list):
+            raise ArtifactParseError(artifact_type, details="No page images found in metadata")
+
+        raw_pages = payload[2]
+        if not raw_pages:
+            raise ArtifactParseError(artifact_type, details="No page images found in metadata")
+
+        pages: list[dict[str, Any]] = []
+        for idx, entry in enumerate(raw_pages, start=1):
+            if not isinstance(entry, list) or not entry:
+                raise ArtifactParseError(
+                    artifact_type, details=f"Invalid page {idx} metadata structure"
+                )
+            media = entry[0]
+            if (
+                not isinstance(media, list)
+                or not media
+                or not isinstance(media[0], str)
+                or not media[0].startswith("http")
+            ):
+                raise ArtifactParseError(
+                    artifact_type, details=f"No image URL found for page {idx}"
+                )
+            width = media[1] if len(media) > 1 and isinstance(media[1], int) else None
+            height = media[2] if len(media) > 2 and isinstance(media[2], int) else None
+            caption = entry[1] if len(entry) > 1 and isinstance(entry[1], str) else None
+            pages.append(
+                {
+                    "page": idx,
+                    "url": media[0],
+                    "width": width,
+                    "height": height,
+                    "caption": caption,
+                }
+            )
+        return pages
+
+    async def _download_visual_pages(
+        self,
+        artifact_type: str,
+        label: str,
+        all_pages: list[dict[str, Any]],
+        output_path: str,
+        pages: Sequence[int] | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Any]:
+        """Download full-resolution page/slide images directly from Google's image URLs."""
+        total = len(all_pages)
+        if pages is not None:
+            selected: list[dict[str, Any]] = []
+            seen: set[int] = set()
+            for page_num in pages:
+                if (
+                    not isinstance(page_num, int)
+                    or isinstance(page_num, bool)
+                    or page_num < 1
+                    or page_num > total
+                ):
+                    raise ValueError(f"Requested {label} {page_num} is out of range (1-{total}).")
+                if page_num not in seen:
+                    seen.add(page_num)
+                    selected.append(all_pages[page_num - 1])
+            if not selected:
+                raise ValueError(f"At least one {label} number must be requested.")
+        else:
+            selected = all_pages
+
+        output_file = Path(output_path)
+        is_image_file_target = output_file.suffix.lower() in _IMAGE_EXTENSIONS
+        pad = max(2, len(str(total)))
+
+        if is_image_file_target and len(selected) == 1:
+            dest_dir = output_file.parent
+            primary_path = output_file
+            single_file_mode = True
+        elif is_image_file_target:
+            dest_dir = output_file.parent
+            primary_path = output_file.parent
+            single_file_mode = False
+        else:
+            dest_dir = output_file
+            primary_path = output_file
+            single_file_mode = False
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        staged_paths: list[Path] = []
+        staged_items: list[tuple[Path, Path, dict[str, Any]]] = []
+        completed_bytes = 0
+
+        try:
+            for item in selected:
+                page_num = item["page"]
+                staged = dest_dir / f".nlm-{label}-{page_num}.{uuid.uuid4().hex}.part"
+                staged_paths.append(staged)
+
+                page_cb: Callable[[int, int], None] | None = None
+                if progress_callback is not None:
+                    base_bytes = completed_bytes
+
+                    def _page_progress(
+                        current: int, total_bytes: int, _base: int = base_bytes
+                    ) -> None:
+                        progress_callback(
+                            _base + current,
+                            (_base + total_bytes) if total_bytes else 0,
+                        )
+
+                    page_cb = _page_progress
+
+                await self._download_url(item["url"], str(staged), page_cb)
+                with open(staged, "rb") as f:
+                    magic = f.read(12)
+                detected_ext = _detect_image_extension(magic)
+                if detected_ext is None:
+                    raise ArtifactDownloadError(
+                        artifact_type,
+                        details=(
+                            f"downloaded {label} {page_num} is not an image "
+                            f"(starts with {magic[:8]!r})"
+                        ),
+                    )
+                completed_bytes += staged.stat().st_size
+
+                if single_file_mode:
+                    final_target = output_file
+                elif is_image_file_target:
+                    final_target = (
+                        dest_dir / f"{output_file.stem}_{label}_{page_num:0{pad}d}{detected_ext}"
+                    )
+                else:
+                    final_target = dest_dir / f"{label}_{page_num:0{pad}d}{detected_ext}"
+
+                staged_items.append((staged, final_target, item))
+
+            saved_files: list[str] = []
+            page_records: list[dict[str, Any]] = []
+            for staged, final_target, item in staged_items:
+                os.replace(staged, final_target)
+                final_str = str(final_target)
+                saved_files.append(final_str)
+                page_records.append(
+                    {
+                        "page": item["page"],
+                        "path": final_str,
+                        "width": item["width"],
+                        "height": item["height"],
+                        "caption": item["caption"],
+                    }
+                )
+        finally:
+            for staged in staged_paths:
+                staged.unlink(missing_ok=True)
+
+        return {
+            "path": str(primary_path),
+            "files": saved_files,
+            "page_count": total,
+            "pages": page_records,
+        }
+
     async def download_slide_deck(
         self,
         notebook_id: str,
@@ -630,25 +950,7 @@ class DownloadMixin(BaseClient):
         Returns:
             The output path.
         """
-        artifacts = self._list_raw(notebook_id)
-
-        # Filter for completed slide decks (Type 8, Status 3)
-        candidates = []
-        for a in artifacts:
-            if isinstance(a, list) and len(a) > 5:  # noqa: SIM102
-                if a[2] == self.STUDIO_TYPE_SLIDE_DECK and a[4] == 3:
-                    candidates.append(a)
-
-        if not candidates:
-            raise ArtifactNotReadyError("slide_deck")
-
-        target = None
-        if artifact_id:
-            target = next((a for a in candidates if a[0] == artifact_id), None)
-            if not target:
-                raise ArtifactNotReadyError("slide_deck", artifact_id)
-        else:
-            target = candidates[0]
+        target = self._select_slide_deck_target(notebook_id, artifact_id)
 
         # Extract URL from target[16]: index 3 = PDF, index 4 = PPTX
         try:
@@ -673,6 +975,104 @@ class DownloadMixin(BaseClient):
 
         except (IndexError, TypeError, AttributeError) as e:
             raise ArtifactParseError("slide_deck", details=str(e)) from e
+
+    async def download_slide_deck_images(
+        self,
+        notebook_id: str,
+        output_path: str,
+        artifact_id: str | None = None,
+        pages: Sequence[int] | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Any]:
+        """Download Slide Deck slides directly as full-resolution PNG images."""
+        target = self._select_slide_deck_target(notebook_id, artifact_id)
+        payload = target[16] if len(target) > 16 else None
+        all_pages = self._extract_visual_pages(payload, "slide_deck")
+        return await self._download_visual_pages(
+            "slide_deck",
+            "slide",
+            all_pages,
+            output_path,
+            pages=pages,
+            progress_callback=progress_callback,
+        )
+
+    async def download_comic(
+        self,
+        notebook_id: str,
+        output_path: str,
+        artifact_id: str | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> str:
+        """Download a Comic to a PDF file.
+
+        Only a completed comic (status 3) is downloadable. Status 1/2 means
+        still generating (retried by the service wait loop); status 4 is a
+        terminal generation failure. The PDF URL is at ``[38][3]``.
+
+        Args:
+            notebook_id: The notebook ID.
+            output_path: Path to save the PDF file.
+            artifact_id: Specific artifact ID, or uses first completed comic.
+            progress_callback: Optional callback(bytes_downloaded, total_bytes).
+
+        Returns:
+            The output path.
+
+        Raises:
+            ArtifactNotReadyError: Comic is missing or still generating.
+            ArtifactDownloadError: Generation failed, or the body is not a PDF.
+            ArtifactParseError: The PDF URL is missing from the payload.
+        """
+        target = self._select_comic_target(notebook_id, artifact_id)
+
+        try:
+            payload = target[38] if len(target) > 38 else None
+            url = payload[3] if isinstance(payload, list) and len(payload) > 3 else None
+        except (IndexError, TypeError, AttributeError) as e:
+            raise ArtifactParseError("comic", details=str(e)) from e
+        if not isinstance(url, str) or not url.startswith("http"):
+            raise ArtifactParseError("comic", details="No PDF URL found in metadata")
+
+        # Stage the transfer next to the destination so a non-PDF body (for
+        # example a login page) never lands at output_path.
+        output_file = Path(output_path)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        staged = output_file.with_name(f".{output_file.name}.{uuid.uuid4().hex}.part")
+        try:
+            await self._download_url(url, str(staged), progress_callback)
+            with open(staged, "rb") as f:
+                magic = f.read(4)
+            if magic != b"%PDF":
+                raise ArtifactDownloadError(
+                    "comic", details=f"downloaded content is not a PDF (starts with {magic!r})"
+                )
+            os.replace(staged, output_file)
+        finally:
+            staged.unlink(missing_ok=True)
+
+        return str(output_file)
+
+    async def download_comic_images(
+        self,
+        notebook_id: str,
+        output_path: str,
+        artifact_id: str | None = None,
+        pages: Sequence[int] | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Any]:
+        """Download Comic pages directly as full-resolution PNG images."""
+        target = self._select_comic_target(notebook_id, artifact_id)
+        payload = target[38] if len(target) > 38 else None
+        all_pages = self._extract_visual_pages(payload, "comic")
+        return await self._download_visual_pages(
+            "comic",
+            "page",
+            all_pages,
+            output_path,
+            pages=pages,
+            progress_callback=progress_callback,
+        )
 
     # =========================================================================
     # Text Artifact Downloads (Report, Mind Map, Data Table)
@@ -1094,14 +1494,19 @@ class DownloadMixin(BaseClient):
         artifacts = self._list_raw(notebook_id)
 
         # Filter for completed data tables (Type 9) and XLSX exports (Type 10).
+        # Exclude type-10 HTML sites and generic non-XLSX file exports.
         candidates = []
         for a in artifacts:
-            if isinstance(a, list) and len(a) > 4:  # noqa: SIM102
-                if (
-                    a[2] in (self.STUDIO_TYPE_DATA_TABLE, self.STUDIO_TYPE_DATA_TABLE_XLSX)
-                    and a[4] == 3
-                ):
-                    candidates.append(a)
+            if (
+                isinstance(a, list)
+                and len(a) > 4
+                and a[4] == 3
+                and (
+                    a[2] == self.STUDIO_TYPE_DATA_TABLE
+                    or (a[2] == self.STUDIO_TYPE_DATA_TABLE_XLSX and self._is_xlsx_artifact(a))
+                )
+            ):
+                candidates.append(a)
 
         if not candidates:
             raise ArtifactNotReadyError("data_table")
@@ -1128,6 +1533,11 @@ class DownloadMixin(BaseClient):
                     raise ArtifactParseError(
                         "data_table",
                         details="Invalid XLSX download metadata at artifact[24]",
+                    )
+                if not self._is_trusted_file_export_url(file_metadata[3]):
+                    raise ArtifactParseError(
+                        "data_table",
+                        details="Download URL must use HTTPS on a trusted Google host",
                     )
                 return self._download_url_sync(file_metadata[3], output_path)
 
@@ -1170,6 +1580,20 @@ class DownloadMixin(BaseClient):
                 "file", details="Viewer URL must use HTTPS on a trusted Google host"
             )
 
+        login_message = (
+            "Download failed: Redirected to login page. Run 'nlm login' to refresh credentials."
+        )
+
+        def validate_viewer_request(request: httpx.Request) -> None:
+            # HTTPX calls request hooks before sending the initial request and each redirect.
+            if not self._is_trusted_file_export_url(str(request.url)):
+                raise ArtifactParseError(
+                    "file", details="Viewer redirects must use HTTPS on trusted Google hosts"
+                )
+            host = request.url.host
+            if host == "accounts.google.com" or host.endswith(".accounts.google.com"):
+                raise AuthenticationError(login_message)
+
         base_headers = getattr(
             self,
             "_PAGE_FETCH_HEADERS",
@@ -1181,9 +1605,18 @@ class DownloadMixin(BaseClient):
                 cookies=self._get_httpx_cookies(),
                 headers=base_headers,
                 follow_redirects=True,
+                event_hooks={"request": [validate_viewer_request]},
                 timeout=timeout,
             ) as client:
                 response = client.get(viewer_url)
+                if response.status_code == 401:
+                    raise AuthenticationError(
+                        "Download failed with HTTP 401. Run 'nlm login' to refresh credentials."
+                    )
+                if "text/html" in response.headers.get("content-type", "").lower():
+                    html = response.content[:8192].lower()
+                    if b"sign in to google" in html or b"accounts.google.com/servicelogin" in html:
+                        raise AuthenticationError(login_message)
                 response.raise_for_status()
                 payload = response.json()
         except (httpx.HTTPError, ValueError, TypeError) as e:
@@ -1218,6 +1651,10 @@ class DownloadMixin(BaseClient):
             and len(artifact) > 24
             and artifact[2] == self.STUDIO_TYPE_DATA_TABLE_XLSX
             and artifact[4] == 3
+            and (
+                artifact_id is not None
+                or (not self._is_site_artifact(artifact) and not self._is_xlsx_artifact(artifact))
+            )
         ]
         if not candidates:
             raise ArtifactNotReadyError("file")
@@ -1255,6 +1692,98 @@ class DownloadMixin(BaseClient):
         ):
             output = output.with_suffix(".pdf")
         return self._download_url_sync(target_url, str(output))
+
+    @staticmethod
+    def _is_xlsx_artifact(artifact: Any) -> bool:
+        """Return True when a raw type-10 Studio artifact is an Excel workbook export."""
+        if not isinstance(artifact, list) or len(artifact) <= 24:
+            return False
+        metadata = artifact[24]
+        if not isinstance(metadata, list):
+            return False
+        filename = metadata[0] if len(metadata) > 0 and isinstance(metadata[0], str) else None
+        mime_type = metadata[1] if len(metadata) > 1 and isinstance(metadata[1], str) else None
+        return mime_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" or (
+            isinstance(filename, str) and filename.lower().endswith(".xlsx")
+        )
+
+    @staticmethod
+    def _is_site_artifact(artifact: Any) -> bool:
+        """Return True when a raw type-10 Studio artifact is an HTML interactive site."""
+        if not isinstance(artifact, list) or len(artifact) <= 24:
+            return False
+        metadata = artifact[24]
+        if not isinstance(metadata, list):
+            return False
+        filename = metadata[0] if len(metadata) > 0 and isinstance(metadata[0], str) else None
+        mime_type = metadata[1] if len(metadata) > 1 and isinstance(metadata[1], str) else None
+        if mime_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" or (
+            isinstance(filename, str) and filename.lower().endswith(".xlsx")
+        ):
+            return False
+        if mime_type == "text/html" or (
+            isinstance(filename, str) and filename.lower().endswith(".html")
+        ):
+            return True
+        config = metadata[5] if len(metadata) > 5 and isinstance(metadata[5], list) else None
+        return bool(config and config[0] == constants.SITE_PIPELINE_WEB_CRAFT)
+
+    def download_site(
+        self,
+        notebook_id: str,
+        output_path: str,
+        artifact_id: str | None = None,
+    ) -> str:
+        """Download an interactive site (self-contained HTML file).
+
+        Filters type-10 Studio artifacts strictly to HTML interactive sites so
+        Excel data tables (also type 10) are never mistaken for sites when
+        ``artifact_id`` is omitted.
+        """
+        sites = [
+            artifact
+            for artifact in self._list_raw(notebook_id)
+            if isinstance(artifact, list)
+            and len(artifact) > 24
+            and artifact[2] == self.STUDIO_TYPE_DATA_TABLE_XLSX
+            and self._is_site_artifact(artifact)
+        ]
+
+        if artifact_id:
+            target = next((artifact for artifact in sites if artifact[0] == artifact_id), None)
+            if target is None:
+                raise ArtifactNotReadyError("site", artifact_id)
+            if target[4] == 4:
+                raise ArtifactDownloadError("site", details="generation failed")
+            if target[4] != 3:
+                raise ArtifactNotReadyError("site", artifact_id)
+        else:
+            completed = [artifact for artifact in sites if artifact[4] == 3]
+            if completed:
+                target = completed[0]
+            elif any(artifact[4] == 4 for artifact in sites):
+                raise ArtifactDownloadError("site", details="generation failed")
+            else:
+                raise ArtifactNotReadyError("site")
+
+        metadata = target[24]
+        if not isinstance(metadata, list) or len(metadata) < 3:
+            raise ArtifactParseError("site", details="Invalid site metadata at artifact[24]")
+
+        direct_url = metadata[3] if len(metadata) > 3 else None
+        if isinstance(direct_url, str) and direct_url:
+            target_url = direct_url
+            if not self._is_trusted_file_export_url(target_url):
+                raise ArtifactParseError(
+                    "site", details="Download URL must use HTTPS on a trusted Google host"
+                )
+        else:
+            viewer_url = metadata[2]
+            if not isinstance(viewer_url, str) or not viewer_url:
+                raise ArtifactParseError("site", details="Site metadata has no download URL")
+            target_url, _ = self._resolve_file_viewer_url(viewer_url)
+
+        return self._download_url_sync(target_url, str(output_path))
 
     # =========================================================================
     # Interactive Artifact Downloads (Quiz, Flashcards)
@@ -1404,9 +1933,11 @@ class DownloadMixin(BaseClient):
                 except json.JSONDecodeError:
                     continue
 
-        # No patterns matched - provide detailed error
-        html_preview = html_content[:500] if html_content else "Empty"
-        logger.error(f"Failed to extract app data. HTML preview: {html_preview}...")
+        # No patterns matched - avoid logging raw HTML content at ERROR level
+        logger.error(
+            "Failed to extract app data from interactive artifact HTML (%d bytes)",
+            len(html_content) if html_content else 0,
+        )
 
         raise ArtifactParseError(
             "interactive",
@@ -1460,8 +1991,8 @@ class DownloadMixin(BaseClient):
         lines = [f"# {title}", ""]
 
         for i, card in enumerate(cards, 1):
-            front = card.get("f", "")
-            back = card.get("b", "")
+            front = flashcard_text(card.get("f", ""))
+            back = flashcard_text(card.get("b", ""))
 
             lines.append(f"## Card {i}")
             lines.append("")
@@ -1511,7 +2042,10 @@ class DownloadMixin(BaseClient):
             return self._format_flashcards_markdown(title, cards)
 
         # Normalize JSON format: {"f": "...", "b": "..."} -> {"front": "...", "back": "..."}
-        normalized = [{"front": c.get("f", ""), "back": c.get("b", "")} for c in cards]
+        normalized = [
+            {"front": flashcard_text(c.get("f", "")), "back": flashcard_text(c.get("b", ""))}
+            for c in cards
+        ]
         return json.dumps({"title": title, "cards": normalized}, indent=2, ensure_ascii=False)
 
     async def _download_interactive_artifact(

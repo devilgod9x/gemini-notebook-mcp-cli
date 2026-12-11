@@ -10,6 +10,7 @@ import logging
 import os
 import time
 import urllib.parse
+from collections.abc import Iterable, Iterator
 from typing import Any, Protocol, cast
 
 import httpx as _httpx
@@ -20,7 +21,52 @@ from .errors import NotebookLMError
 
 logger = logging.getLogger("notebooklm_mcp.api")
 
+
+def _iter_query_lines(chunks: Iterable[str]) -> Iterator[str]:
+    """Split protocol lines on LF while preserving Unicode separators inside JSON."""
+    pending: list[str] = []
+    for chunk in chunks:
+        lines = chunk.split("\n")
+        pending.append(lines[0])
+        if len(lines) == 1:
+            continue
+        yield "".join(pending)
+        yield from lines[1:-1]
+        pending = [lines[-1]] if lines[-1] else []
+    if pending:
+        yield "".join(pending)
+
+
+def _debug_log_head(lines: Iterable[str], limit: int = 2000) -> Iterator[str]:
+    """Pass lines through, logging the first ``limit`` chars at DEBUG level."""
+    head: list[str] | None = [] if logger.isEnabledFor(logging.DEBUG) else None
+    size = 0
+    for line in lines:
+        if head is not None:
+            head.append(line[: limit - size])
+            size += len(head[-1]) + 1
+            if size >= limit:
+                logger.debug("Raw query response (first %d chars): %s", limit, "\n".join(head))
+                head = None
+        yield line
+    if head:
+        logger.debug("Raw query response (first %d chars): %s", limit, "\n".join(head))
+
+
 DEFAULT_QUERY_TIMEOUT = 120.0
+_MAX_CONVERSATION_TURN_PAGES = 50
+
+
+def _turn_key(entry: Any) -> tuple[Any, Any] | None:
+    """Identity of a khqZz turn entry: (turn_id, turn_type), or None if unusable.
+
+    Keyed on the type as well as the ID so that an answer and its query can
+    never collide even if they share an ID.
+    """
+    if isinstance(entry, list) and len(entry) >= 3 and isinstance(entry[0], (str, int)):
+        return (entry[0], entry[2])
+    return None
+
 
 GOOGLE_ERROR_CODES = {
     1: "CANCELLED",
@@ -257,48 +303,97 @@ class ConversationMixin(BaseClient):
             notebook_id: The notebook UUID (used for the source-path request
                 param only; NotebookLM keys the lookup by conversation_id)
             conversation_id: The conversation UUID (from get_conversation_id)
-            limit: Max number of turns to fetch from the server (default: 20)
+            limit: Page size per server request, counted in entries (one
+                query or one answer), so 20 entries = 10 turns (default: 20).
+                All pages are followed until the server stops returning a
+                continuation token.
 
         Returns:
             List of {"turn": int, "query": str, "answer": str} dicts in
             chronological order (oldest first), or None if the server
             returned no turns (new/empty conversation) or the call failed.
         """
-        try:
-            result = self._call_rpc(
-                self.RPC_GET_CONVERSATION_TURNS,
+        # Response format per page: [[turn, turn, ...], continuation_token].
+        # The token goes back in request slot 5 (proto field 6) to fetch the
+        # next, older page; follow it until the server returns none.
+        raw_turns: list[Any] = []
+        page_token: Any = None
+        seen_tokens: set[str] = set()
+        seen_turn_keys: set[tuple[Any, Any]] = set()
+        for _page in range(_MAX_CONVERSATION_TURN_PAGES):
+            params: list[Any] = [
                 [
-                    [
-                        2,
-                        None,
-                        [1],
-                        [1, None, None, None, None, None, None, None, None, None, [1, 3]],
-                    ],
+                    2,
                     None,
-                    None,
-                    conversation_id,
-                    limit,
+                    [1],
+                    [1, None, None, None, None, None, None, None, None, None, [1, 3]],
                 ],
-                path=f"/notebook/{notebook_id}",
-            )
-        except Exception:
-            logger.debug(
-                "Failed to fetch server conversation turns for conversation %s",
+                None,
+                None,
+                conversation_id,
+                limit,
+            ]
+            if page_token:
+                params.append(page_token)  # proto field 6: next-page token
+            try:
+                result = self._call_rpc(
+                    self.RPC_GET_CONVERSATION_TURNS,
+                    params,
+                    path=f"/notebook/{notebook_id}",
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to fetch an older page of conversation turns for %s; "
+                    "returning the turns already fetched",
+                    conversation_id,
+                )
+                if not raw_turns:
+                    return None
+                break
+            if not result or not isinstance(result, list):
+                break
+            page = result[0]
+            # Keep only turns not already collected. If the server ignores the
+            # token it returns the same newest page again, and this stops the
+            # loop before duplicates are added.
+            fresh: list[Any] = []
+            for entry in page if isinstance(page, list) else []:
+                key = _turn_key(entry)
+                if key is not None:
+                    if key in seen_turn_keys:
+                        continue
+                    seen_turn_keys.add(key)
+                fresh.append(entry)
+            if not fresh:
+                break
+            raw_turns.extend(fresh)
+            page_token = result[1] if len(result) > 1 else None
+            if not page_token:
+                break
+            if str(page_token) in seen_tokens:
+                logger.warning(
+                    "Conversation turns pagination repeated a token for %s; stopping",
+                    conversation_id,
+                )
+                break
+            seen_tokens.add(str(page_token))
+        else:
+            logger.warning(
+                "Conversation turns pagination hit the %d-page safety bound for %s; "
+                "older turns may be missing",
+                _MAX_CONVERSATION_TURN_PAGES,
                 conversation_id,
             )
+
+        if not raw_turns:
             return None
 
-        # Response format: [[turn, turn, ...], continuation_token]. Turns
-        # alternate newest-first: [answer_turn, query_turn, answer_turn, ...]
+        # Turns alternate newest-first across the accumulated pages:
+        # [answer_turn, query_turn, answer_turn, ...]
         #   answer_turn = [turn_id, [sec, nsec], 2, None, [[answer_text, ...], ...]]
         #   query_turn  = [turn_id, [sec, nsec], 1, query_text]
         # The answer text is nested one level inside content[0] (itself
         # [answer_text, None, [conv_id, conv_id, num]]), not content[0] directly.
-        if not result or not isinstance(result, list):
-            return None
-        raw_turns = result[0] if result else None
-        if not isinstance(raw_turns, list) or not raw_turns:
-            return None
 
         pairs: list[tuple[str, str]] = []  # (query, answer), newest first
         pending_answer: str | None = None
@@ -338,10 +433,18 @@ class ConversationMixin(BaseClient):
         Returns:
             True if the deletion was acknowledged by the server.
         """
+        # Captured from the web UI: consumer header, conversation ID, null, 1.
+        # The notebook ID is carried by source-path, not this body.
         result = self._call_rpc(
             self.RPC_DELETE_CHAT_HISTORY,
-            [notebook_id, conversation_id],
+            [
+                [2, None, [1], [1, None, None, None, None, None, None, None, None, None, [1, 3]]],
+                conversation_id,
+                None,
+                1,
+            ],
             path=f"/notebook/{notebook_id}",
+            retry_server_errors=False,
         )
         # Also clear local cache if present
         with self._state_lock:
@@ -455,6 +558,7 @@ class ConversationMixin(BaseClient):
         # Build source IDs structure: [[[sid]]] for each source (3 brackets, not 4!)
         sources_array = [[[sid]] for sid in source_ids] if source_ids else []
 
+        params: list[Any]
         if getattr(self, "_is_enterprise", lambda: False)():
             # Enterprise query params structure:
             # [[[[sid]]], query, {"70000": "projects/{project_id}/locations/{location}/notebooks/{notebook_id}"}]
@@ -473,15 +577,32 @@ class ConversationMixin(BaseClient):
                 {"70000": resource_name},
             ]
         else:
-            # Query params structure (from network capture)
-            # For new conversations: params[2] = None
-            # For follow-ups: params[2] = [[answer, null, 2], [query, null, 1], ...]
+            # Consumer GenerateFreeFormStreamed 9-slot request structure
+            # (boq_labs-tailwind-frontend_20261105.11_p0):
+            #   [0] sources_array: [[[sid]], ...]
+            #   [1] query_text
+            #   [2] conversation_history: None for new, [[answer, null, 2], [query, null, 1], ...] for follow-ups
+            #   [3] client capability descriptor (same 4-slot header used by khqZz and e3bVqc/delete_chat_history)
+            #   [4] conversation_id
+            #   [5] drafted_context (None)
+            #   [6] tool_executions (None)
+            #   [7] notebook_id
+            #   [8] query_mode (1)
             params = [
                 sources_array,
                 query_text,
                 conversation_history,  # None for new, history array for follow-ups
-                [2, None, [1]],
+                [
+                    2,
+                    None,
+                    [1],
+                    [1, None, None, None, None, None, None, None, None, None, [1, 3]],
+                ],
                 conversation_id,
+                None,
+                None,
+                notebook_id,
+                1,
             ]
 
         # Use compact JSON format matching Chrome (no spaces)
@@ -534,16 +655,23 @@ class ConversationMixin(BaseClient):
         headers = {"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"}
         if self._cdp_rpc_transport_enabled():
             response_text = self._post_form_via_cdp(url, body, request_timeout)
+
+            logger.debug("Raw query response (first 2000 chars): %s", response_text[:2000])
+
+            # Parse streaming response
+            answer_text, citation_data, server_conv_id = self._parse_query_response(response_text)
         else:
-            with _httpx.Client(timeout=request_timeout, cookies=cookies, headers=headers) as client:
-                response = client.post(url, content=body)
+            # Read the stream line by line: the endpoint repeats the whole answer
+            # and source snapshot in every frame, so the full body can reach ~1 GB
+            # (issues #314, #424). Only the current frame is kept in memory.
+            with (
+                _httpx.Client(timeout=request_timeout, cookies=cookies, headers=headers) as client,
+                client.stream("POST", url, content=body) as response,
+            ):
                 response.raise_for_status()
-                response_text = response.text
-
-        logger.debug("Raw query response (first 2000 chars): %s", response_text[:2000])
-
-        # Parse streaming response
-        answer_text, citation_data, server_conv_id = self._parse_query_response(response_text)
+                answer_text, citation_data, server_conv_id = self._parse_query_response(
+                    _debug_log_head(_iter_query_lines(response.iter_text()))
+                )
 
         # If the server assigned a conversation ID in the response, use it.
         # This is the key mechanism for chat history persistence — the server
@@ -614,7 +742,9 @@ class ConversationMixin(BaseClient):
     # Response Parsing
     # =========================================================================
 
-    def _parse_query_response(self, response_text: str) -> tuple[str, dict[str, Any], str | None]:
+    def _parse_query_response(
+        self, response_text: str | Iterable[str]
+    ) -> tuple[str, dict[str, Any], str | None]:
         """Parse the streaming response from the query endpoint.
 
         The query endpoint returns a streaming response with multiple chunks.
@@ -629,19 +759,18 @@ class ConversationMixin(BaseClient):
             where server_conversation_id is the ID assigned by the NotebookLM
             backend (used for persistent chat history), or None if not found.
         """
-        # Remove anti-XSSI prefix
-        start_offset = 4 if response_text.startswith(")]}'") else 0
 
-        def _iter_lines():
+        def _iter_lines(body: str) -> Iterator[str]:
             """Yield response lines without materializing the full body."""
-            line_start = start_offset
-            response_length = len(response_text)
+            # Remove anti-XSSI prefix
+            line_start = 4 if body.startswith(")]}'") else 0
+            response_length = len(body)
             while line_start < response_length:
-                line_end = response_text.find("\n", line_start)
+                line_end = body.find("\n", line_start)
                 if line_end == -1:
-                    yield response_text[line_start:]
+                    yield body[line_start:]
                     return
-                yield response_text[line_start:line_end]
+                yield body[line_start:line_end]
                 line_start = line_end + 1
 
         longest_answer = ""
@@ -668,10 +797,12 @@ class ConversationMixin(BaseClient):
                     longest_thinking = text
 
         # Parse chunks - prioritize type 1 (answers) over type 2 (thinking)
-        lines = iter(_iter_lines())
+        lines = (
+            _iter_lines(response_text) if isinstance(response_text, str) else iter(response_text)
+        )
         for raw_line in lines:
             line = raw_line.strip()
-            if not line:
+            if not line or line == ")]}'":
                 continue
 
             # Try to parse as byte count (indicates next line is JSON)
@@ -1034,6 +1165,13 @@ class ConversationMixin(BaseClient):
                         "source_id": source_id,
                         "citation_number": citation_number,
                     }
+                    # Preserve the provider's opaque passage identifier, without
+                    # assuming it is unique or stable across future queries.
+                    chunk = passage[0]
+                    if isinstance(chunk, list) and chunk and isinstance(chunk[0], str):
+                        opaque_passage_id = chunk[0].strip()
+                        if opaque_passage_id:
+                            ref_entry["chunk_id"] = opaque_passage_id
                     if cited_text:
                         ref_entry["cited_text"] = cited_text
 

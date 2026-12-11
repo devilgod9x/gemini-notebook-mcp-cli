@@ -4,6 +4,7 @@ import contextlib
 import logging
 import os
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any, NamedTuple, TypeVar
 
 import typer
@@ -32,12 +33,14 @@ from notebooklm_tools.cli.commands.studio import (
 )
 from notebooklm_tools.cli.commands.studio import (
     audio_app,
+    comic_app,
     data_table_app,
     flashcards_app,
     infographic_app,
     mindmap_app,
     quiz_app,
     report_app,
+    site_app,
     slides_app,
     video_app,
 )
@@ -114,7 +117,7 @@ def _auth_failure_from_result(result: Any) -> Exception:
     Returns:
         An AuthenticationError whose message/hint match the failure reason.
     """
-    from notebooklm_tools.core.exceptions import AuthenticationError
+    from notebooklm_tools.services.errors import AuthenticationError
 
     reason = result.reason or "unknown"
     if reason == "no_tokens":
@@ -143,7 +146,7 @@ def _best_effort_notebook_count(profile: Any) -> int | None:
 
     The notebook count is a convenience shown alongside a successful auth
     check. A slow or timed-out notebook list must never turn an otherwise-valid
-    session into a failure, so every error here degrades to ``None``.
+    session into a failure. API authentication rejections still invalidate it.
 
     Args:
         profile: The loaded profile whose credentials are used for the call.
@@ -151,29 +154,26 @@ def _best_effort_notebook_count(profile: Any) -> int | None:
     Returns:
         The number of notebooks, or None if the list could not be fetched.
     """
-    from notebooklm_tools.core.client import NotebookLMClient
+    from notebooklm_tools.services.auth import get_notebook_count
+    from notebooklm_tools.services.errors import ServiceError
 
     try:
-        with NotebookLMClient(
-            cookies=profile.cookies,
-            csrf_token=profile.csrf_token or "",
-            session_id=profile.session_id or "",
-            build_label=profile.build_label or "",
-            base_host=profile.base_host or "",
-            profile_name=getattr(profile, "name", None),
-        ) as client:
-            return len(client.list_notebooks())
-    except Exception:
-        return None
+        return get_notebook_count(profile)
+    except ServiceError as exc:
+        raise _auth_failure_from_result(SimpleNamespace(reason="expired")) from exc
 
 
 def _validate_saved_profile(auth: Any) -> tuple[Any, int | None]:
-    """Validate saved credentials using the lightweight authoritative check.
+    """Validate saved credentials using the same policy as MCP auth recovery.
 
-    Validity is decided by ``check_validity`` (a homepage probe), not by a full
-    ``list_notebooks()`` call, so a slow notebook list on a large account cannot
-    turn a valid session into a crash or false failure. The notebook count is
-    fetched as a best-effort extra and is None when it cannot be retrieved.
+    The CLI previously treated a successful homepage probe as authoritative.
+    That can produce a false positive when Google's homepage still accepts the
+    cookies but NotebookLM RPCs reject them. Reuse credentials_are_usable so
+    nlm login, nlm login --check, and the MCP auth broker agree on
+    configured/stale/unverified state.
+
+    The notebook count remains best-effort display metadata and never changes
+    an otherwise-valid result.
 
     Args:
         auth: The AuthManager for the profile being checked.
@@ -182,13 +182,38 @@ def _validate_saved_profile(auth: Any) -> tuple[Any, int | None]:
         A tuple of (profile, notebook_count) where notebook_count may be None.
 
     Raises:
-        AuthenticationError: If the credentials are not valid.
+        AuthenticationError: If the credentials are not usable.
     """
-    p = auth.load_profile()
+    from notebooklm_tools.services.auth import credentials_are_usable
+    from notebooklm_tools.services.errors import AuthenticationError
 
-    result = auth.check_validity(live=True)
-    if not result.valid:
-        raise _auth_failure_from_result(result)
+    p = auth.load_profile()
+    usable, status, detail = credentials_are_usable(force=True, profile=p.name)
+    if not usable:
+        if status == "not_configured":
+            raise AuthenticationError(
+                "No saved credentials found.",
+                hint="Run 'nlm login' to authenticate.",
+            )
+        if status == "stale":
+            raise AuthenticationError(
+                "Credentials have expired.",
+                hint="Run 'nlm login' to re-authenticate.",
+            )
+        if status == "unverified":
+            suffix = f": {detail}" if detail else ""
+            raise AuthenticationError(
+                f"Could not verify NotebookLM credentials{suffix}",
+                hint=(
+                    "Check your connection and try again — your saved credentials may "
+                    "still be valid."
+                ),
+            )
+        suffix = f": {detail}" if detail else ""
+        raise AuthenticationError(
+            f"Authentication check failed ({status}){suffix}",
+            hint="Run 'nlm login' to re-authenticate.",
+        )
 
     return p, _best_effort_notebook_count(p)
 
@@ -200,7 +225,7 @@ def _print_auth_valid(profile: Any, notebook_count: int | None) -> None:
         console.print(f"  Notebooks found: {notebook_count}")
     else:
         console.print(
-            "  [dim]Notebook count unavailable (network slow); credentials are valid[/dim]"
+            "  [dim]Notebook count unavailable; credentials passed the authentication check[/dim]"
         )
     if profile.email:
         console.print(f"  Account: {profile.email}")
@@ -216,10 +241,17 @@ class StorageChoice(NamedTuple):
 _T = TypeVar("_T")
 
 
+def _choose_1_or_2() -> int:
+    # Range checked here: Typer >= 0.26 no longer ships Click, so click.IntRange is gone.
+    while True:
+        answer = typer.prompt("Choose 1 or 2", type=int, default=1)
+        if answer in (1, 2):
+            return answer
+        console.print("Please enter 1 or 2.")
+
+
 def _choose_storage_mode(profile: str, storage_flag: str | None) -> StorageChoice:
     """Decide plain vs protected BEFORE the browser opens. Writes nothing to disk."""
-    import click
-
     from notebooklm_tools.services import auth_storage as st
     from notebooklm_tools.services.auth import AuthManager
     from notebooklm_tools.utils.config import get_auth_storage_mode
@@ -289,7 +321,7 @@ def _choose_storage_mode(profile: str, storage_flag: str | None) -> StorageChoic
             f"  1) Use '{suggestion}' instead and protect the login [green](recommended)[/green]"
         )
         console.print(f"  2) Keep '{profile}' as a plain file")
-        answer = typer.prompt("Choose 1 or 2", type=click.IntRange(1, 2), default=1)
+        answer = _choose_1_or_2()
         if answer == 2:
             return StorageChoice("file", True, True)
         if not st.keystore_available():
@@ -306,7 +338,7 @@ def _choose_storage_mode(profile: str, storage_flag: str | None) -> StorageChoic
         "  1) Protected - encrypted, key kept in your OS keystore [green](recommended)[/green]"
     )
     console.print("  2) Plain file - simple, readable by anything on this computer")
-    answer = typer.prompt("Choose 1 or 2", type=click.IntRange(1, 2), default=1)
+    answer = _choose_1_or_2()
     if answer == 1 and not st.keystore_available():
         console.print(
             "Your OS keystore isn't available right now, so this login will be saved as a "
@@ -355,14 +387,14 @@ def _maybe_prompt_protect_mode(profile: str) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return
 
-    from notebooklm_tools.core.credential_store import CredentialStore
-    from notebooklm_tools.core.notices import (
-        get_protect_answer,
-        record_protect_answer,
-    )
     from notebooklm_tools.services.auth_storage import (
+        CredentialStore,
         find_plain_backup_files,
         set_storage_mode,
+    )
+    from notebooklm_tools.services.notices import (
+        get_protect_answer,
+        record_protect_answer,
     )
 
     if get_protect_answer(profile) is not None:
@@ -472,9 +504,12 @@ def login_callback(
 
     To switch active accounts, run `nlm login switch <profile>`.
     """
-    from notebooklm_tools.core.errors import ClientAuthenticationError
-    from notebooklm_tools.core.exceptions import AccountMismatchError, NLMError
     from notebooklm_tools.services.auth import AuthManager
+    from notebooklm_tools.services.errors import (
+        AccountMismatchError,
+        ClientAuthenticationError,
+        NLMError,
+    )
     from notebooklm_tools.utils.auth_browser import extract_cookies_via_browser, select_auth_backend
     from notebooklm_tools.utils.config import get_config
 
@@ -543,7 +578,7 @@ def login_callback(
     from notebooklm_tools.utils.config import get_auth_storage_mode
 
     if get_auth_storage_mode(profile) == "protected":
-        from notebooklm_tools.core.credential_store import CredentialStore
+        from notebooklm_tools.services.auth_storage import CredentialStore
 
         store = CredentialStore()
         if not store.is_available():
@@ -1041,9 +1076,8 @@ def profile_rename(
     new_name: str = typer.Argument(..., help="New profile name"),
 ) -> None:
     """Rename an authentication profile."""
-    from notebooklm_tools.core.exceptions import NLMError
     from notebooklm_tools.services.auth_storage import rename_profile
-    from notebooklm_tools.services.errors import ServiceError
+    from notebooklm_tools.services.errors import NLMError, ServiceError
 
     try:
         result = rename_profile(old_name, new_name)
@@ -1098,14 +1132,18 @@ def auth_refresh(
         "-p",
         help="Profile to refresh (default: the configured default profile).",
     ),
+    http_only: bool = typer.Option(
+        False,
+        "--http-only",
+        help="Refresh cookies and page tokens over HTTP, without launching a browser.",
+    ),
 ) -> None:
-    """Refresh a session non-interactively so Google reissues its cookies.
+    """Refresh NotebookLM authentication without an interactive sign-in.
 
-    Runs a headless-browser pass against the saved Chrome profile, which makes
-    Google reissue the short-lived cookies (``*PSIDTS``) that keep a session
-    alive. Unlike ``nlm login``, this needs no user interaction, so schedulers
-    (cron/launchd) can keep an unattended session alive without an interactive
-    re-login. Exits non-zero if the refresh fails, so scripts can react.
+    Default mode uses the managed headless browser and can renew PSIDTS cookies.
+    --http-only never launches a browser: it refreshes eligible cookies and
+    CSRF/session tokens, then requires an authenticated RPC before saving.
+    Browserless refresh cannot revive a fully expired Google login.
     """
     import os
 
@@ -1119,7 +1157,7 @@ def auth_refresh(
         )
         raise typer.Exit(1)
 
-    if os.environ.get("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH") == "1":
+    if not http_only and os.environ.get("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH") == "1":
         console.print(
             "[yellow]![/yellow] Headless refresh is disabled via "
             "NOTEBOOKLM_DISABLE_HEADLESS_REFRESH. Unset it to run a refresh."
@@ -1127,12 +1165,27 @@ def auth_refresh(
         raise typer.Exit(1)
 
     profile_name = profile or get_config().auth.default_profile
+    if http_only:
+        from notebooklm_tools.services.auth_http import refresh_auth_http_only
+        from notebooklm_tools.services.errors import ServiceError
+
+        with console.status(f"Checking browserless refresh for '{profile_name}'..."):
+            try:
+                refresh_auth_http_only(profile_name)
+            except ServiceError as exc:
+                console.print(f"[red]✗[/red] HTTP-only refresh failed: {exc}")
+                raise typer.Exit(1) from exc
+        console.print(f"[green]✓[/green] HTTP-only session refresh validated for '{profile_name}'.")
+        return
 
     from notebooklm_tools.utils.auth_browser import run_headless_auth
 
     with console.status(f"Refreshing session for profile '{profile_name}'..."):
         try:
-            tokens = run_headless_auth(profile_name=profile_name)
+            tokens = run_headless_auth(
+                profile_name=profile_name,
+                raise_on_error=True,
+            )
         except Exception as exc:
             console.print(f"[red]✗[/red] Refresh failed: {exc}")
             raise typer.Exit(1) from exc
@@ -1260,7 +1313,11 @@ def storage_harden(
         console.print(f"[red]Error:[/red] {exc.user_message}")
         raise typer.Exit(1) from exc
     console.print(
-        "[green]✓[/green] Storage folder is now restricted to your user and Local System."
+        "[green]✓[/green] Inherited access removed; your user and Local System have full control."
+    )
+    console.print(
+        "[dim]Explicit permissions another account already had directly on this folder "
+        f'are not removed. Check with: icacls "{preview["path"]}"[/dim]'
     )
 
 
@@ -1514,6 +1571,8 @@ app.add_typer(flashcards_app, name="flashcards", help="Create flashcards")
 app.add_typer(mindmap_app, name="mindmap", help="Create and manage mind maps")
 app.add_typer(slides_app, name="slides", help="Create slide decks")
 app.add_typer(infographic_app, name="infographic", help="Create infographics")
+app.add_typer(comic_app, name="comic", help="Create and revise comics (PDF)")
+app.add_typer(site_app, name="site", help="Create interactive sites (HTML web apps)")
 app.add_typer(video_app, name="video", help="Create video overviews")
 app.add_typer(data_table_app, name="data-table", help="Create data tables")
 
@@ -1629,9 +1688,9 @@ def cli_main() -> None:
             raise
     except Exception as e:
         # Import here to avoid circular dependencies
-        from notebooklm_tools.core.errors import ClientAuthenticationError
-        from notebooklm_tools.core.exceptions import (
+        from notebooklm_tools.services.errors import (
             AuthenticationError,
+            ClientAuthenticationError,
             NLMError,
         )
         from notebooklm_tools.utils.config import ConfigError

@@ -9,6 +9,7 @@ Internal API. See CLAUDE.md for full documentation.
 """
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -34,16 +35,33 @@ from .retry import (
     RETRYABLE_CONNECT_ERRORS,
     is_retryable_error,
 )
-from .utils import (
-    RPC_NAMES,
-    _decode_request_body,
-    _format_debug_json,
-    _parse_url_params,
-)
+from .utils import RPC_NAMES
 
 # Configure logger (API internals only logged at DEBUG level, usually disabled)
 logger = logging.getLogger("notebooklm_mcp.api")
 logger.setLevel(logging.WARNING)  # Suppress internal API logs by default
+
+# Only these verified read-only RPCs may be replayed after an ambiguous 5xx/429
+# or RESOURCE_EXHAUSTED response. Unknown RPC IDs fail closed: the provider may
+# already have committed a write before returning an error.
+_REPLAY_SAFE_READ_RPCS = frozenset(
+    {
+        "wXbhsf",
+        "rLM1Ne",
+        "hizoJc",
+        "yR9Yof",
+        "hPTbtc",
+        "khqZz",
+        "VfAZjd",
+        "tr032e",
+        "e3bVqc",
+        "gArtLc",
+        "v9rmvd",
+        "JFMDGd",
+        "rG2vCb",
+        "EylDcb",
+    }
+)
 
 
 def _safe_int_env(name: str, default: int) -> int:
@@ -252,6 +270,7 @@ class BaseClient:
     RPC_ADD_SOURCE = "izAoDd"  # Used for URL, text, and Drive sources (legacy)
     RPC_ADD_SOURCE_V2 = "ozz5Z"  # URL source addition (new rollout, issue #121)
     RPC_ADD_SOURCE_FILE = "o4cbdc"  # Register file for resumable upload
+    RPC_SEARCH_RELEVANT_CHUNKS = "ASU5Oe"  # Read-only indexed passage retrieval
     RPC_GET_SOURCE = "hizoJc"  # Get source details
     RPC_CHECK_FRESHNESS = "yR9Yof"  # Check if Drive source is stale
     RPC_SYNC_DRIVE = "FLmJqe"  # Sync Drive source with latest content
@@ -344,7 +363,9 @@ class BaseClient:
     STUDIO_TYPE_SLIDE_DECK = constants.STUDIO_TYPE_SLIDE_DECK
     STUDIO_TYPE_DATA_TABLE = constants.STUDIO_TYPE_DATA_TABLE
     STUDIO_TYPE_DATA_TABLE_XLSX = constants.STUDIO_TYPE_DATA_TABLE_XLSX
+    STUDIO_TYPE_SITE = constants.STUDIO_TYPE_SITE
     STUDIO_TYPE_INTERACTIVE_REPORT = constants.STUDIO_TYPE_INTERACTIVE_REPORT
+    STUDIO_TYPE_COMIC = constants.STUDIO_TYPE_COMIC
 
     # Audio formats and lengths
     AUDIO_FORMAT_DEEP_DIVE = constants.AUDIO_FORMAT_DEEP_DIVE
@@ -454,6 +475,7 @@ class BaseClient:
         project_id: str | None = None,
         auth_revision: str | None = None,
         is_env_auth: bool | None = None,
+        rpc_transport: str | None = None,
     ):
         """
         Initialize the base client.
@@ -482,6 +504,7 @@ class BaseClient:
         self._base_host = base_host
         self._profile_name = profile_name
         self._auth_revision = auth_revision
+        self._rpc_transport = rpc_transport
         if is_env_auth is None:
             self._is_env_auth = bool(os.environ.get("NOTEBOOKLM_COOKIES") and profile_name is None)
         else:
@@ -866,6 +889,8 @@ class BaseClient:
         return present
 
     def _cdp_rpc_transport_enabled(self) -> bool:
+        if getattr(self, "_rpc_transport", None) is not None:
+            return self._rpc_transport == "cdp"
         from .cdp_transport import cdp_transport_enabled
 
         return cdp_transport_enabled()
@@ -930,6 +955,7 @@ class BaseClient:
         path: str = "/",
         timeout: float | None = None,
         _server_retry: int = 0,
+        retry_server_errors: bool = True,
     ) -> Any:
         """Execute a batchexecute RPC through the experimental CDP transport."""
         self._prepare_cdp_transport(timeout if timeout is not None else DEFAULT_TIMEOUT)
@@ -946,7 +972,7 @@ class BaseClient:
             return self._extract_rpc_result(parsed, rpc_id)
         except ResourceExhaustedError:
             max_retries = _rate_limit_max_retries()
-            if _server_retry < max_retries:
+            if retry_server_errors and _server_retry < max_retries:
                 import time as _time
 
                 delay = min(DEFAULT_BASE_DELAY * (2**_server_retry), DEFAULT_MAX_DELAY)
@@ -964,6 +990,7 @@ class BaseClient:
                     path,
                     timeout,
                     _server_retry=_server_retry + 1,
+                    retry_server_errors=retry_server_errors,
                 )
             raise
 
@@ -986,10 +1013,11 @@ class BaseClient:
         2. Reload cookies from disk (handles external re-authentication)
         3. Run headless auth (auto-refresh if Chrome profile has saved login)
 
-        retry_server_errors: False disables the HTTP 5xx/429 replay. Use for
-        non-idempotent mutations whose delivery may have succeeded (e.g. the
-        Rytqqe kickoff).
+        Ambiguous server responses are replayed only for explicitly allowlisted
+        read-only RPCs; mutation and unknown RPC IDs fail closed even when
+        retry_server_errors=True. Connection-not-established retries remain safe.
         """
+        retry_server_errors = retry_server_errors and rpc_id in _REPLAY_SAFE_READ_RPCS
         if self._cdp_rpc_transport_enabled():
             return self._call_rpc_via_cdp(
                 rpc_id,
@@ -997,35 +1025,22 @@ class BaseClient:
                 path,
                 timeout,
                 _server_retry=_server_retry,
+                retry_server_errors=retry_server_errors,
             )
 
         client = self._get_client()
         body = self._build_request_body(rpc_id, params)
         url = self._build_url(rpc_id, path)
 
-        # Enhanced debug logging
+        # Diagnostic output must never include notebook content, URL session
+        # parameters, RPC request payloads, or authentication-related data.
         if logger.isEnabledFor(logging.DEBUG):
-            method_name = RPC_NAMES.get(rpc_id, "unknown")
-            logger.debug("=" * 70)
-            logger.debug(f"RPC Call: {rpc_id} ({method_name})")
-            logger.debug("-" * 70)
-
-            # Parse and display URL params
-            url_params = _parse_url_params(url)
-            logger.debug("URL Parameters:")
-            for key, value in url_params.items():
-                logger.debug(f"  {key}: {value}")
-
-            # Decode and display request body
-            logger.debug("-" * 70)
-            logger.debug("Request Params:")
-            decoded_body = _decode_request_body(body)
-            if "params" in decoded_body:
-                logger.debug(_format_debug_json(decoded_body["params"]))
-            elif "f.req" in decoded_body:
-                logger.debug(_format_debug_json(decoded_body["f.req"]))
-            else:
-                logger.debug(_format_debug_json(decoded_body))
+            logger.debug(
+                "RPC Call: %s (%s); request_bytes=%d",
+                rpc_id,
+                RPC_NAMES.get(rpc_id, "unknown"),
+                len(body),
+            )
 
         try:
             if timeout:
@@ -1033,15 +1048,11 @@ class BaseClient:
             else:
                 response = client.post(url, content=body)
 
-            # Log response before raise_for_status (so we can see error responses)
+            # Preserve status and size for diagnosis, never authenticated body.
             if logger.isEnabledFor(logging.DEBUG):
-                logger.debug("-" * 70)
-                logger.debug(f"Response Status: {response.status_code}")
                 logger.debug(
-                    "Raw response (first 2000 chars): %s",
-                    response.text[:2000] if response.text else "(empty)",
+                    "RPC response: status=%d; bytes=%d", response.status_code, len(response.content)
                 )
-                logger.debug("=" * 70)
 
             response.raise_for_status()
 
@@ -1051,12 +1062,8 @@ class BaseClient:
                 logger.debug("RPC IDs in response: %s", self._extract_present_rpc_ids(parsed))
             result = self._extract_rpc_result(parsed, rpc_id)
 
-            # Enhanced debug logging for extracted result
             if logger.isEnabledFor(logging.DEBUG):
-                logger.debug("-" * 70)
-                logger.debug("Response Data:")
-                logger.debug(_format_debug_json(result))
-                logger.debug("=" * 70)
+                logger.debug("RPC result received: type=%s", type(result).__name__)
 
             return result
 
@@ -1135,9 +1142,9 @@ class BaseClient:
             raise
 
         except ResourceExhaustedError:
-            # RPC-level rate limit (HTTP 200, error code 8). Back off and retry.
+            # RPC-level 429-equivalent error: do not replay uncertain mutations.
             max_retries = _rate_limit_max_retries()
-            if _server_retry < max_retries:
+            if retry_server_errors and _server_retry < max_retries:
                 import time as _time
 
                 delay = min(DEFAULT_BASE_DELAY * (2**_server_retry), DEFAULT_MAX_DELAY)
@@ -1298,34 +1305,24 @@ class BaseClient:
                 raise ValueError(f"Failed to fetch NotebookLM page: HTTP {response.status_code}")
 
             html = response.text
+            # Google can serve the signed-out landing page with HTTP 200.
+            # Detect it before token extraction or writing a misleading dump.
+            if "landing-header-signin" in html:
+                raise ValueError(
+                    "Authentication expired: Google session is not signed in. "
+                    "Run `nlm login` to re-authenticate."
+                )
 
-            # Extract CSRF token — try multiple known key names in case Google changes
-            # the primary key (SNlM0e). Falls back to 'at=' and 'FdrFJe' patterns.
+            # Extract the CSRF token from SNlM0e; session IDs are not CSRF tokens.
             from .auth import extract_csrf_from_page_source, extract_session_id_from_page
 
             csrf_token = extract_csrf_from_page_source(html)
             if not csrf_token:
-                # Save HTML for debugging
-                from notebooklm_tools.utils.config import get_storage_dir
-
-                debug_dir = get_storage_dir()
-                debug_path = debug_dir / "debug_page.html"
-                # The dump is the authenticated page: session identifiers and
-                # notebook metadata. Create it 0o600 atomically rather than
-                # writing first and narrowing after, which leaves a window in
-                # which the file is world-readable.
-                fd = os.open(str(debug_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                try:
-                    f = os.fdopen(fd, "w", encoding="utf-8")
-                except BaseException:
-                    os.close(fd)
-                    raise
-                with f:
-                    f.write(html)
+                # The authenticated page can contain session and notebook
+                # metadata. Never persist or log its raw HTML on failure.
                 raise ValueError(
-                    f"Could not extract CSRF token from page. "
-                    f"Page saved to {debug_path} for debugging. "
-                    f"The page structure may have changed."
+                    "Could not extract CSRF token from page. "
+                    "The page structure may have changed; no HTML was saved."
                 )
 
             # Extract session ID (FdrFJe, falling back to f.sid=) - optional but helps.
@@ -1466,39 +1463,50 @@ class BaseClient:
         if os.environ.get("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH") == "1":
             logger.debug("Headless refresh disabled via NOTEBOOKLM_DISABLE_HEADLESS_REFRESH")
             return False
-        try:
-            from notebooklm_tools.utils.auth_browser import run_headless_auth
-            from notebooklm_tools.utils.config import get_config
+        from notebooklm_tools.utils.config import get_config
 
-            profile_name = self._profile_name or get_config().auth.default_profile
-            tokens = run_headless_auth(
-                profile_name=profile_name,
-                expected_revision=starting_rev,
-                force=False,
-            )
-            if tokens:
-                with self._state_lock:
-                    self.cookies = tokens.cookies
-                    self.csrf_token = tokens.csrf_token
-                    self._session_id = tokens.session_id
-                    self._auth_revision = getattr(tokens, "revision", None)
-                return True
-        except StaleRevisionError:
-            # Disk changed while browser ran; keep disk login and drop browser result
-            logger.info("Disk credentials changed during headless auth; keeping disk credentials.")
-            reloaded = load_cached_tokens(profile_name=self._profile_name)
-            if reloaded:
-                with self._state_lock:
-                    self.cookies = reloaded.cookies
-                    self.csrf_token = reloaded.csrf_token
-                    self._session_id = reloaded.session_id
-                    if reloaded.build_label:
-                        self._bl = reloaded.build_label
-                    if reloaded.base_host:
-                        self._base_host = reloaded.base_host
-                    self._auth_revision = reloaded.revision
-                return True
-        except Exception as e:
-            logger.debug(f"Headless auth failed: {e}")
+        from .auth_recovery_budget import run_automatic_recovery
 
-        return False
+        profile_name = self._profile_name or get_config().auth.default_profile
+
+        def recover():
+            try:
+                from notebooklm_tools.utils.auth_browser import run_headless_auth
+
+                return run_headless_auth(
+                    profile_name=profile_name,
+                    expected_revision=starting_rev,
+                    force=False,
+                )
+            except StaleRevisionError:
+                # Keep credentials saved by a concurrent external login.
+                logger.info(
+                    "Disk credentials changed during headless auth; keeping disk credentials."
+                )
+                return load_cached_tokens(profile_name=profile_name)
+            except Exception as e:
+                logger.debug(f"Headless auth failed: {e}")
+                return None
+
+        budget_revision = starting_rev
+        if budget_revision is None:
+            # File-mode profiles have no envelope revision. A cookie change
+            # from an external login must still reset the recovery budget.
+            cookie_snapshot = cached.cookies if cached else self.cookies
+            budget_revision = hashlib.sha256(
+                json.dumps(cookie_snapshot, sort_keys=True).encode()
+            ).hexdigest()
+        tokens = run_automatic_recovery(profile_name, budget_revision, recover)
+        if not tokens:
+            logger.info("Automatic headless auth failed or deferred by per-profile recovery budget")
+            return False
+        with self._state_lock:
+            self.cookies = tokens.cookies
+            self.csrf_token = tokens.csrf_token
+            self._session_id = tokens.session_id
+            if tokens.build_label:
+                self._bl = tokens.build_label
+            if tokens.base_host:
+                self._base_host = tokens.base_host
+            self._auth_revision = getattr(tokens, "revision", None)
+        return True

@@ -358,7 +358,7 @@ does not change the `Rytqqe` outcome (see the Interactive Report section).
 | `Rytqqe` | Kick off generation of a (suggested) artifact | `[[2, null, null, [1, null*9, [1]], [[1, 4, 8, 10, 14, 2, 3, 6]]], "<artifact_id>"]` (plain-string id) |
 | `Fxmvse` | Set artifact read state | `[config, artifact_id, [null, null, null, null, 0], [["is_unread"]]]` |
 | `HpN0Ub` | Mark artifact viewed / session bookkeeping | `[config, [artifact_id]]` (returns `[]`) |
-| `KmcKPe` | Revise Slide Deck | `[[2], artifact_id, [[[0-based_index, "instruction"], ...]]]` |
+| `KmcKPe` | Revise Slide Deck / Comic | `[[2], artifact_id, [[[0-based_index, "instruction"], ...]]]` (comic form below) |
 | `yyryJe` | Generate Mind Map | See Mind Map RPCs section |
 | `CYK0Xb` | Save Mind Map | See Mind Map RPCs section |
 | `cFji9` | List Mind Maps | `[notebook_id]` |
@@ -509,14 +509,18 @@ POST /_/LabsTailwindUi/data/google.internal.labs.tailwind.orchestration.v1.LabsT
 ### Query Request Structure
 ```python
 params = [
-    [  # Source IDs - each in nested array
-        [[["source_id_1"]]],
-        [[["source_id_2"]]],
+    [  # [0] Source IDs - [[[sid]], ...]
+        [["source_id_1"]],
+        [["source_id_2"]],
     ],
-    "Your question here",  # Query text
-    None,
-    [2, None, [1]],  # Config
-    "conversation-uuid"  # For follow-up questions
+    "Your question here",  # [1] Query text
+    None,  # [2] Conversation history (None for new, turn pairs for follow-ups)
+    [2, None, [1], [1, None, None, None, None, None, None, None, None, None, [1, 3]]],  # [3] Client capability descriptor
+    "conversation-uuid",  # [4] Conversation ID
+    None,  # [5] Drafted context (unused)
+    None,  # [6] Tool executions (unused)
+    "notebook-uuid",  # [7] Explicit notebook/project ID
+    1,  # [8] Query mode
 ]
 
 f_req = [None, json.dumps(params)]
@@ -550,14 +554,25 @@ params = [
     None,
     None,
     "conversation-uuid",  # from get_conversation_id()
-    20,                   # max turns to return (page size; no pagination implemented yet)
+    20,                   # page size in ENTRIES, not turns: 20 entries = 10 query/answer turns
+    "continuation_token", # optional slot 5 (proto field 6): omit for the first (newest) page
 ]
 ```
 
 ### Response
 ```
-[[turn, turn, ...], "continuation_token"]
+[[turn, turn, ...], "continuation_token"]   # more pages follow
+[[turn, turn, ...]]                         # last page: no token element at all
 ```
+
+**Pagination (verified live 2026-12-08):** pass the returned token back in request
+slot 5 to get the next, older page. Pages do not overlap and the server drops the
+token (the response has length 1) on the last page. A 13-turn chat came back as two
+pages (20 + 6 entries) and a 23-turn chat as three (20 + 20 + 6); every turn ID
+is a 36-character UUID string, unique across pages and between the query and
+answer entries. `get_conversation_turns()` follows the token up to 50 pages and
+also skips any `(turn_id, type)` it has already seen, stopping when a page adds
+nothing new, so a server that ignored the token could not produce duplicates.
 Turns are returned **newest-first**, alternating **answer then query** per turn pair
 (the same `[answer, None, 2]` / `[query, None, 1]` shape the client already builds
 locally in `_build_conversation_history()` for follow-up queries):
@@ -573,8 +588,9 @@ locally in `_build_conversation_history()` for follow-up queries):
 to chronological order, and returns `[{"turn": 1, "query": ..., "answer": ...}, ...]` —
 the same shape as the local-cache-based `get_conversation_history()`. Only plain
 answer/query text is extracted; the rich formatting and citation spans are not yet
-parsed. The `continuation_token` for fetching turns beyond the requested `limit` is
-not yet used (no pagination).
+parsed. Pages are accumulated before pairing, so a query and answer split across a
+page boundary still pair correctly and turn numbers run 1..N over the whole chat.
+`scripts/smoke_conversation_turns.py` re-checks all of this against a live chat.
 
 ---
 
@@ -624,8 +640,9 @@ Initiates a Deep Research session with extended web crawling and AI-generated re
 # Example: [null, [1], ["enterprise kubernetes trends 2025", 1], 5, "549e31df-..."]
 
 # Response
-["task_id", "report_id"]
-# Example: ["a02dd39b-94c0-443e-b9e4-9c15ab9016c5", null]
+["report_token", "task_uuid"]
+# Example: ["ChBl...", "a02dd39b-94c0-443e-b9e4-9c15ab9016c5"]
+# Note: Slot 1 (task_uuid) is the polling/import ID returned by e3bVqc and accepted by LBwxtb.
 ```
 
 ### `e3bVqc` - Poll Research Results
@@ -909,7 +926,28 @@ Returns the same structure as `R7cb6c` (Create Studio Content):
 - Multiple slides can be revised in one call
 - Original deck settings (focus prompt, language, format, length) are preserved
 - Poll with `gArtLc` (studio_status) for completion
-- Only slide decks support revision (no other artifact types)
+- Only slide decks and comics support revision
+
+#### Comic revision
+
+Captured from the web app on 2026-12-08. Same RPC, different config block and up to three change slots:
+
+```python
+params = [
+    [2, None, None, [1, None, None, None, None, None, None, None, None, None, [1]],
+     [[1, 25, 4, 8, 10, 14, 2, 3, 6]]],
+    comic_artifact_id,
+    [
+        [[1, "Make it night time"]],  # edits: [0-based original page, instruction]
+        [["The seal waves goodbye"]],  # new pages: [instruction]
+        [0, 1, -1, 2],                 # final order; -1 = next new page; omitted = deleted
+    ],
+]
+```
+
+Unused slots are `null` and trailing `null` slots are dropped: an edit alone is
+`[[[1, "..."]]]`, a deletion alone is `[None, None, [0, 2, 3, 4]]`, a move alone
+is `[None, None, [2, 0, 1, 3, 4]]`.
 
 ### Audio Options
 
@@ -978,6 +1016,105 @@ params = [
 | **Formats** | 1=Detailed Deck (comprehensive), 2=Presenter Slides (key points) |
 | **Lengths** | 1=Short, 3=Default |
 | **Languages** | BCP-47 codes: "en", "es", "fr", "de", "ja", etc. |
+
+### Comic Request (type 12)
+
+Comics are created with the same `R7cb6c` (`CreateArtifact`) RPC as the other
+Studio types. The payload is 39 slots long; type code `12` is at `[2]`, sources
+at `[3]`, and the comic options at `[38]`. Verified live 2026-12-08 with the
+styles Default, Watercolor, Kawaii and Fantasy, all three lengths (1, 5 and 12
+pages), portrait and landscape, an empty prompt sent as `None`, and a one-source
+subset of a two-source notebook. The server fills `comic_options[8]` itself.
+Stored artifacts hold the title at `[38][1]`, creation time at `[15]` and the
+last update (completion) time at `[10]`.
+
+```python
+params = [
+    [2],                           # Config
+    notebook_id,                   # Notebook UUID
+    [
+        None, None,
+        12,                        # STUDIO_TYPE_COMIC
+        [[[source_id1]], [[source_id2]], ...],  # Source IDs (nested arrays)
+        None, None, None, None, None, None, None, None, None, None,  # [4]-[13]
+        None, None, None, None, None, None, None, None, None, None,  # [14]-[23]
+        None, None, None, None, None, None, None, None, None, None,  # [24]-[33]
+        None, None, None, None,        # [34]-[37]
+        [
+            [                          # comic_options (see slot table)
+                focus_prompt or None,         # [0] steering prompt
+                language_code,                # [1] BCP-47, e.g. "en"
+                style_code,                   # [2] 6 default, 1 watercolor, 2 kawaii, 3 fantasy
+                None, None, None,             # [3]-[5] unknown
+                portrait,                     # [6] bool: False landscape, True portrait
+                length_code,                  # [7] 1 one page, 2 medium, 3 long
+                None,                         # [8] unknown
+            ],
+            "",                               # title (always empty; NotebookLM names it)
+        ],                                    # content[38]
+    ]
+]
+```
+
+`content` is always 39 long. Slots `[4]-[37]` other than the ones above are null.
+
+### Comic Options
+
+| Slot (`comic_options[i]`) | Meaning | Values |
+|---------------------------|---------|--------|
+| `[0]` | User steering prompt | String, max 5000 chars. Empty prompt sent as `None` (the UI wire value for empty is unverified) |
+| `[1]` | Language | BCP-47 codes |
+| `[2]` | Visual style | 6=Default, 1=Watercolor, 2=Kawaii, 3=Fantasy |
+| `[3]`, `[4]`, `[5]` | Unknown | Sent as `None` (UI default). Meaning not yet identified |
+| `[6]` | Orientation | `false`=Landscape, `true`=Portrait (square is not offered) |
+| `[7]` | Length | 1=One page, 2=Medium (default), 3=Long |
+| `[8]` | Unknown | Sent as `None` |
+
+Client mapping: `COMIC_STYLES`, `COMIC_LENGTHS`, and `COMIC_ORIENTATIONS` in
+`core/constants.py`. The orientation is a plain `dict[str, bool]` rather than a
+`CodeMapper`, because `CodeMapper` holds integers.
+
+### Comic Artifact Layout
+
+A comic is returned in the standard artifact list (`gArtLc` / status poll).
+The comic options are echoed back at `artifact[38]`, followed by the output:
+
+```
+artifact[38] = [comic_options, title, pages, pdf_url]
+  [38][2]  pages: [[[image_url, width, height], caption, panel_text], ...]   (one entry per page)
+  [38][3]  pdf_url: contribution.usercontent.google.com/download?...          (PDF, populated when complete)
+```
+
+- Page image URLs are `lh3.googleusercontent.com` links (2688x1512 observed for comics;
+  slide decks use the exact same `[16][2]` layout at 1376x768). Both `download_comic_images`
+  and `download_slide_deck_images` fetch these native PNGs directly (all pages or a 1-based
+  subset), validating image magic bytes before writing. `comic_page_count` is `len([38][2])`
+  and `slide_deck_page_count` is `len([16][2])`.
+- `download_comic` fetches `[38][3]` and checks the first bytes are `%PDF`
+  before writing, so a login page or other HTML body never lands as `.pdf`.
+  The live capture downloaded a 26 MB PDF (`%PDF-1.4`) through the HTTP helper.
+
+### Comic Status Codes
+
+| Code | Meaning | Handling |
+|------|---------|----------|
+| 1 | Generating | Not ready (retried by `wait`) |
+| 2 | Generating (queued) | Shown as `queued`; not ready (retried by `wait`) |
+| 3 | Completed | Downloadable; `[38][3]` has the PDF URL |
+| 4 | Failed | Terminal. `download_comic` raises without polling further |
+| 5 | Suggested | Not generated yet |
+
+Generation time varies: 131 s for one page and 765 s for five pages (three comics
+running at once) were observed, with 393 s in an earlier run. `download_artifact`'s
+default `wait_timeout` (180 s) is too short for a comic; use at least 1200 s.
+
+### Comic Open Questions
+
+- Meaning of `comic_options[3..5]` (sent as null) and `[8]` (server-filled, 1 or 2 observed).
+- The web UI's own `Generate now` request has not been captured.
+- Whether "Generate later" creates a draft artifact.
+- Error code and message on an account without the Comic rollout.
+- Zero-source comics: the client refuses to create a comic with no sources.
 
 ### Studio Flow Summary
 
@@ -1417,6 +1554,24 @@ params = [
 
 **Note:** Data table options appear at position 18 in the content array, requiring 14 nulls after the sources.
 
+### Chat Route Fallback (Data table removed from Studio)
+
+As of 2026-11, the web UI no longer lists Data table in the Studio panel and
+`R7cb6c` rejects type 9 with `INVALID_ARGUMENT` (error code 3) for every
+payload variant tried (issue #429). Asking the notebook chat for an Excel file
+still works and produces a **type 10** artifact (`data_table_xlsx`).
+
+`create_artifact(..., "data_table")` falls back on code 3 when Google supplies
+no more specific error detail:
+
+1. Ask the notebook chat in a new conversation to create an Excel file with a
+   unique filename from the selected sources.
+2. Poll Studio for a `data_table_xlsx` artifact with that filename and return its
+   ID. Matching the filename keeps overlapping requests from returning each
+   other's files.
+
+The fallback adds one turn to the notebook's chat history.
+
 ---
 
 ## Mind Map RPCs
@@ -1622,7 +1777,9 @@ for item in items:
     content = item[1][1]
     try:
         parsed = json.loads(content)
-        if "children" in parsed or "nodes" in parsed:
+        if isinstance(parsed, dict) and any(
+            isinstance(parsed.get(key), (list, dict)) for key in ("children", "nodes")
+        ):
             # It's a mind map
         else:
             # It's a note
@@ -1700,8 +1857,9 @@ null  # Null on success
 | 7 | Infographic | `R7cb6c` |
 | 8 | Slide Deck | `R7cb6c` |
 | 9 | Data Table | `R7cb6c` |
-| 10 | Data Table file export (XLSX/CSV/...) | `R7cb6c` |
+| 10 | Data Table file export (`application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` / `.xlsx`), **Interactive Site** (`content_studio_web_craft`: `content[24][5] = [1, focus_prompt, language, true]`, `text/html` / `.html`), or generic Studio file export | `R7cb6c` |
 | 11 | Interactive Report (embeds Studio elements; options at index 34) | `R7cb6c` + `v9rmvd` + `rc3d8d`/`Rytqqe` |
+| 12 | Comic (PDF; options at `[38]`, output at `[38][3]`) | `R7cb6c` |
 | N/A | Mind Map | `yyryJe` + `CYK0Xb` (separate RPCs) |
 
 ---
@@ -1759,6 +1917,14 @@ Each source in the notebook response has this structure:
 ```
 
 ### Source Types (metadata position 4)
+
+The metadata example above shows a Drive source. For URL-bearing responses,
+web sources (type 5) carry `[url]` at `metadata[7]`; YouTube sources (type 9)
+carry `[url, video_id, channel]` at `metadata[5]` and normally leave
+`metadata[7]` empty. The shared URL extractor checks position 7 first, then
+falls back to position 5 only for YouTube. These are response metadata slots,
+not the positions used in the add-source request payload.
+
 | Type | Meaning | Drive Doc Info | Can Sync |
 |------|---------|----------------|----------|
 | 1 | **Google Docs** (Documents, including Gemini Notes) | `[doc_id, version_hash]` | **Yes** |
@@ -1843,6 +2009,12 @@ The MCP needs these cookies (automatically filtered from the full cookie header)
    - Subsequent requests reuse cached tokens
    - No fetching needed
    - Cache updates automatically when tokens are refreshed
+
+`SNlM0e` is the CSRF field. `FdrFJe` is a session ID and `cfb2h` is a build
+label; neither proves sign-in or substitutes for a CSRF token. Unrelated
+`at=` text in page markup is not a token either. Interactive CDP login requires
+the actual CSRF field together with the required signed-in cookies. Live
+validation of a homepage without CSRF falls back to a notebook API check.
 
 ---
 
@@ -2027,6 +2199,35 @@ GyzE7e([[2], notebook_id, [label_id_to_remove]])
 
 ---
 
+## Collection RPCs
+
+Collections group notebooks on the home page. They share RPC IDs with labels but use a different header as the first param:
+
+```python
+header = [2, null, [1], [1, null, null, null, null, null, null, null, null, null, [1, 3]]]
+```
+
+Create (`agX4Bc`, returns every collection) and delete (`GyzE7e`) are unchanged; see `core/collections.py`.
+
+### `le8sX` — Collection Mutation (Rename / Emoji / Add / Remove Notebooks)
+
+```python
+# Request params
+[header, null, collection_id, edit_payload, 3]
+# Response: [] (empty = success)
+```
+
+The web UI sends **one operation per call** (captured from notebook.google.com):
+
+| Operation | `edit_payload` |
+|---|---|
+| Rename | `[[[new_name]]]` |
+| Set emoji | `[[[null, "📁"]]]` |
+| Add notebooks | `[[null, null, null, [[notebook_id, ...]]], []]` |
+| Remove notebooks | `[[null, null, null, null, [[notebook_id, ...]]], []]` |
+
+Add/remove carry only the **delta**, not the full membership list. Sending the full list, or name and notebooks in one payload, returns `INVALID_ARGUMENT`. `edit_collection(notebook_ids=...)` therefore reads the current membership and issues separate add/remove calls. The RPC also returns `[]` for an unknown `collection_id`, so `edit_collection` looks the collection up before writing and raises if it does not exist.
+
 ## User Tier and Usage Limits
 
 ### `ozz5Z` — Get User Subscription Tier
@@ -2164,3 +2365,17 @@ quota" or as a free-tier account. Run `nlm auth refresh` and retry.
 
 **Implementation:** `core/usage.py` (`UsageMixin`), `services/usage.py`,
 `nlm usage`, MCP tool `usage_get`.
+
+### Experimental native source retrieval (ASU5Oe)
+See [verified request and response structure](native-source-search-experimental.md#verified-request-structure). Read-only and disabled by default.
+
+### Delete notebook chat history (J7Gthc)
+
+Captured from the web UI on 2026-11-04. Notebook ID belongs in source-path;
+the body uses a consumer request header and conversation ID:
+
+    [[2, null, [1], [1, null, null, null, null, null, null, null, null, null, [1, 3]]], conversation_id, null, 1]
+
+Never replay this mutation after an ambiguous response. Successful deletion
+returns a non-null acknowledgement and clears turns; the persistent conversation
+ID may remain. Verify empty server turns rather than disappearance of the ID.
