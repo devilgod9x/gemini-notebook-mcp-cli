@@ -291,6 +291,10 @@ nlm usage                # Xem con lai bao nhieu quota (rolling window + weekly)
 nlm --version            # Xem phien ban, tu kiem tra co tag moi cua fork tren GitHub khong
 ```
 
+> Kiem tra cap nhat goi `api.github.com` (toi da khoang 1 lan/ngay, chi gui
+> User-Agent `notebooklm-mcp-cli`, khong gui cookie hay du lieu Google). Muon tat
+> han: dat `NOTEBOOKLM_DISABLE_UPDATE_CHECK=1` (ap dung cho CLI va MCP server).
+
 ## 8. Xu ly su co thuong gap
 
 | Trieu chung | Nguyen nhan thuong gap | Cach xu ly |

@@ -12,6 +12,7 @@ from notebooklm_tools.utils.versioning import (
     fork_upgrade_commands,
     is_fork_build,
     is_newer_version,
+    update_check_disabled,
 )
 
 from ._utils import logged_tool
@@ -56,6 +57,10 @@ def _get_latest_pypi_version() -> str | None:
     network timeout on every server_info() call.
     """
     global _version_cache
+
+    # NOTEBOOKLM_DISABLE_UPDATE_CHECK=1: never contact PyPI or GitHub.
+    if update_check_disabled():
+        return None
 
     def _cached_value(now: float) -> tuple[bool, str | None]:
         cached = _version_cache
@@ -225,6 +230,8 @@ def server_info() -> dict[str, Any]:
         - latest_version: Latest version on PyPI, or the fork's newest git tag
           for a fork build (or None if check failed)
         - update_available: True if a newer version is available
+        - update_check: "enabled", or "disabled" when NOTEBOOKLM_DISABLE_UPDATE_CHECK=1
+          (then latest_version is None and nothing contacted PyPI or GitHub)
         - auth_status: configured | stale | unverified | not_configured | error
         - storage_warning: Short warning if conflict/pending op exists (or None)
         - update_command: Command to run to update
@@ -253,6 +260,7 @@ def server_info() -> dict[str, Any]:
         "status": "success",
         "version": __version__,
         "latest_version": latest,
+        "update_check": "disabled" if update_check_disabled() else "enabled",
         "update_available": update_available,
         "auth_status": _check_auth_status(),
         "storage_warning": _check_storage_warning(),

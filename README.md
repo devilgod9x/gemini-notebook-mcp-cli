@@ -227,7 +227,7 @@ uv tool install .
 
 ## Upgrading
 
-`nlm` tells you when a newer fork release is tagged and prints the exact command. To upgrade by hand, install the newest tag from the [tags page](https://github.com/devilgod9x/gemini-notebook-mcp-cli/tags) over the old one:
+`nlm` tells you when a newer fork release is tagged and prints the exact command. It checks the fork's tags on `api.github.com` at most once a day (sending no Google data); set `NOTEBOOKLM_DISABLE_UPDATE_CHECK=1` to turn that off. To upgrade by hand, install the newest tag from the [tags page](https://github.com/devilgod9x/gemini-notebook-mcp-cli/tags) over the old one:
 
 ```bash
 # Using uv
