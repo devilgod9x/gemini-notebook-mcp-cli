@@ -18,6 +18,7 @@ from notebooklm_tools.utils.versioning import (
     fork_upgrade_commands,
     is_fork_build,
     is_newer_version,
+    update_check_disabled,
 )
 
 
@@ -225,6 +226,10 @@ def check_for_updates() -> tuple[bool, str | None]:
         Tuple of (update_available, latest_version).
         Uses cached result if available and fresh.
     """
+    # NOTEBOOKLM_DISABLE_UPDATE_CHECK=1: no network call and no cache read/write.
+    if update_check_disabled():
+        return False, None
+
     # Check cache first (a cached failure also short-circuits, see TTLs above)
     cached = _get_cached_version_info()
     if cached:

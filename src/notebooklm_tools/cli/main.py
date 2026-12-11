@@ -1633,10 +1633,17 @@ def main(
 
     if version:
         from notebooklm_tools.cli.utils import check_for_updates, print_update_available
+        from notebooklm_tools.utils.versioning import (
+            UPDATE_CHECK_DISABLE_ENV,
+            update_check_disabled,
+        )
 
         console.print(f"nlm version {__version__}")
 
         # Check for updates when showing version
+        if update_check_disabled():
+            console.print(f"[dim]Update check disabled ({UPDATE_CHECK_DISABLE_ENV}=1).[/dim]")
+            raise typer.Exit()
         update_available, latest = check_for_updates()
         if update_available and latest:
             print_update_available(latest)

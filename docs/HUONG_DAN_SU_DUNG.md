@@ -43,7 +43,7 @@ can API key rieng, vi Google khong co public API cho NotebookLM.
 Cach khuyen nghi (dung [uv](https://docs.astral.sh/uv/)):
 
 ```bash
-uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3"
 ```
 
 > Day la ban fork, **khong co tren PyPI**. Goi `notebooklm-mcp-cli` tren PyPI la ban
@@ -58,9 +58,9 @@ Cac cach khac (xem [README → Installation](../README.md#installation) de
 biet day du):
 
 ```bash
-pip install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"      # dung pip
-pipx install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"     # dung pipx
-uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2" nlm --help   # chay thu khong can cai
+pip install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3"      # dung pip
+pipx install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3"     # dung pipx
+uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3" nlm --help   # chay thu khong can cai
 ```
 
 > Yeu cau Python >= 3.11.
@@ -290,6 +290,10 @@ nlm setup list          # Liet ke app nao dang duoc cau hinh MCP
 nlm usage                # Xem con lai bao nhieu quota (rolling window + weekly)
 nlm --version            # Xem phien ban, tu kiem tra co tag moi cua fork tren GitHub khong
 ```
+
+> Kiem tra cap nhat goi `api.github.com` (toi da khoang 1 lan/ngay, chi gui
+> User-Agent `notebooklm-mcp-cli`, khong gui cookie hay du lieu Google). Muon tat
+> han: dat `NOTEBOOKLM_DISABLE_UPDATE_CHECK=1` (ap dung cho CLI va MCP server).
 
 ## 8. Xu ly su co thuong gap
 

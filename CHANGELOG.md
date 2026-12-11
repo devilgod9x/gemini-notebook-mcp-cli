@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0+devilgod9x.3] - 2026-12-12
+
+Install docs now pin `v0.19.0-devilgod9x.3`.
+
+### Added (fork)
+- **`NOTEBOOKLM_DISABLE_UPDATE_CHECK=1` turns off update checks.** With it set, nothing contacts PyPI (upstream builds) or `api.github.com` (fork builds) to look for a newer version: the notice after `nlm` commands is skipped, `nlm --version` prints "Update check disabled", and the MCP `server_info` tool returns `latest_version: null`, `update_available: false` and the new field `update_check: "disabled"`. The update-check cache file is neither read nor written. `server_info` reports `update_check: "enabled"` otherwise.
+
 ## [0.19.0+devilgod9x.2] - 2026-12-12
 
 ### Fixed (fork)

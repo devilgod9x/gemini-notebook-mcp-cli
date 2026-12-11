@@ -17,7 +17,7 @@ the [CLI Guide](CLI_GUIDE.md) and [MCP Guide](MCP_GUIDE.md).
 
 If you have never used `notebooklm-mcp-cli` before, the path is:
 
-1. **Install** — `uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"` (this fork is not on PyPI). This gives you both
+1. **Install** — `uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3"` (this fork is not on PyPI). This gives you both
    the `nlm` CLI and the `notebooklm-mcp` server binary. See the
    [README → Installation](../README.md#installation) section for
    alternatives (`uvx`, `pip`, `pipx`, source install).
@@ -63,7 +63,7 @@ recommended.
 ### 1. Install the unified CLI/MCP
 
 ```bash
-uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.2"
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3"
 ```
 
 This installs both `nlm` and the `notebooklm-mcp` server binary.

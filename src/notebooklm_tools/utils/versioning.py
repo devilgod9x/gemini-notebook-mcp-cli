@@ -1,11 +1,23 @@
 """Shared package-version comparison helpers."""
 
 import json
+import os
 import re
 import time
 import urllib.request
 
 from packaging.version import InvalidVersion, Version
+
+UPDATE_CHECK_DISABLE_ENV = "NOTEBOOKLM_DISABLE_UPDATE_CHECK"
+
+
+def update_check_disabled() -> bool:
+    """Return True when NOTEBOOKLM_DISABLE_UPDATE_CHECK=1 turns off update checks.
+
+    When set, nothing contacts PyPI or GitHub to look for a newer version
+    (CLI notice, ``nlm --version`` and the MCP ``server_info`` tool).
+    """
+    return os.environ.get(UPDATE_CHECK_DISABLE_ENV) == "1"
 
 
 def is_newer_version(current: str, latest: str) -> bool:
@@ -93,6 +105,8 @@ def fetch_latest_fork_version(timeout: float = 2) -> str | None:
     tag is not missed once the repository has more than 100 tags. ``timeout`` is
     the budget for the whole lookup, not per page.
     """
+    if update_check_disabled():
+        return None
     deadline = time.monotonic() + timeout
     url: str | None = FORK_TAGS_API_URL
     names: list[str] = []
