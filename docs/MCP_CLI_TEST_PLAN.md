@@ -1,11 +1,11 @@
 # Gemini Notebook (formerly Google NotebookLM) MCP - Comprehensive Test Plan
 
-**Purpose:** Verify all **53 MCP tools** work correctly.
+**Purpose:** Verify all **55 MCP tools** work correctly.
 
 **Version:** 2.7 (Updated 2026-09-27 - synchronized current MCP surface)
 
 **Changes from v2.6:**
-- Current tool count: 53 tools — adds `profile`, `alias` and `chat_save_to_note`, plus `pipeline` create and profile info in `server_info` (v0.15.0).
+- Current tool count: 55 tools — adds `chat_delete` with an explicit confirmation gate.
 
 **Historical changes from v2.1:**
 - The test plan previously covered 39 tools, including consolidated notes, labels, async query, batch, pipeline, tags, and server_info.
@@ -53,6 +53,27 @@ Refresh authentication tokens for NotebookLM.
 ```
 
 **Expected:** Success message with auth status.
+
+---
+
+### Authentication regressions (#379, #380, #381)
+
+Run `uv run pytest tests/test_auth_open_issues.py`.
+
+- Both page parsers must preserve the minus sign in `FdrFJe` and `f.sid` session IDs.
+- An HTTP 200 page containing `landing-header-signin` must report expired authentication
+  before attempting token extraction or writing a page-structure debug dump.
+- In isolated file-mode storage, writing tokens from a stale root `auth.json` mirror
+  must raise `StaleRevisionError` and preserve the canonical profile. A new login must
+  still update both stores. Never inject stale credentials into a real user profile.
+
+Live verification: list notebooks twice through HTTP and CDP, and verify an anonymous
+homepage request reports expired authentication. For the stale-mirror check, use a
+private temporary storage directory containing a copy of working credentials; reject
+an injected synthetic stale mirror, then verify the preserved credentials can still
+list notebooks twice. Run live checks separately from pytest's storage monitor.
+A positive live session ID verifies compatibility only; the negative-ID case requires
+its regression fixture unless Google supplies a negative ID for the current session.
 
 ---
 
@@ -124,6 +145,17 @@ I need to authenticate with NotebookLM.
 
 **Expected:** Chrome opens, logs in, and tokens are saved. On WSL2, Windows Chrome opens and
 the CDP connection succeeds in both NAT and mirrored networking modes.
+
+**Anonymous-session regression (#350):**
+1. Run login with a new profile. Before signing in, the browser must remain open;
+   a public landing page, build label, or anonymous `NID` cookie must not finish login.
+2. Complete Google sign-in. Login saves signed-in cookies and a CSRF token, then
+   closes the browser it launched. Verify the profile with `nlm login --check`.
+3. If sign-in times out, login fails without saving anonymous credentials.
+4. For a profile previously saved with only `NID`, rerunning login opens the
+   sign-in browser. `--check` must not report success based on a public HTTP 200 page.
+5. An API authentication rejection must fail validation; a genuine network timeout
+   remains inconclusive and must not be mislabeled as credential expiry.
 
 ---
 
@@ -740,6 +772,28 @@ Create an infographic for notebook [notebook_id]:
 
 ---
 
+### Test 5.6b - Create Comic
+**Tool:** `studio_create`
+**CLI:** `nlm comic create [notebook_id] --style watercolor --length medium --orientation portrait --confirm`
+
+**Prompt:**
+```
+Create a comic for notebook [notebook_id]:
+- artifact_type: comic
+- comic_style: watercolor
+- comic_length: medium
+- orientation: portrait
+- confirm: True
+```
+
+**Expected:** Comic generation started. Generation takes about 2-15 minutes. Poll `studio_status` until the comic is `completed` and `comic_url` is set.
+A second call with `orientation=square` must fail with a validation error (comics support landscape and portrait only).
+Comics are rolled out per Google account; if the account does not have Comic yet, the error includes a rollout hint.
+
+**Visual Styles Available:** default, watercolor, kawaii, fantasy. **Lengths:** one_page, medium, long.
+
+---
+
 ### Test 5.7 - Create Slide Deck
 **Tool:** `studio_create`
 **CLI:** `nlm slides create [notebook_id] --format detailed_deck --length short --confirm`
@@ -785,7 +839,11 @@ Create a data table for notebook [notebook_id]:
 - confirm: True
 ```
 
-**Expected:** Data table generation started.
+**Expected:** Data table generation started. On accounts where Studio rejects
+type 9 (Data table removed from Studio), the call falls back to the notebook
+chat and returns a completed `data_table_xlsx` artifact: "Data table created as
+an Excel file (...) through the notebook chat." This takes 1-2 minutes and adds
+one chat turn to the notebook.
 
 ---
 
@@ -843,6 +901,22 @@ Revise the slide deck artifact [artifact_id] in notebook [notebook_id]:
 - New artifact_id returned (different from original)
 - Original artifact unchanged
 - **Verify:** Run `studio_status` — new deck appears with "(2)" suffix in title.
+
+### Test 5.13 - Revise Comic
+**Tool:** `studio_revise`
+**CLI:** `nlm comic revise <notebook_id> <artifact_id> --page '2 Make it night time' --delete 4 --confirm`
+
+**Prompt:**
+```
+Revise the comic [artifact_id] in notebook [notebook_id]:
+- slide_instructions: [{"slide": 2, "instruction": "Make it night time"}]
+- delete_pages: [4]
+- confirm: true
+```
+
+**Expected:**
+- New comic artifact with status "in_progress"; original unchanged
+- When completed, it has one page fewer and page 2 shows the change
 
 ---
 
@@ -925,6 +999,24 @@ Download slide deck from notebook [notebook_id]:
 
 ---
 
+### Test 6.5b - Download Comic
+**Tool:** `download_artifact`
+**CLI:** `nlm download comic [notebook_id] --id [comic_id] --output comic.pdf`
+
+**Prompt:**
+```
+Download the completed comic for notebook [notebook_id]:
+- artifact_type: comic
+- artifact_id: [comic_id]
+- output_path: comic.pdf
+- wait: True
+- wait_timeout: 600
+```
+
+**Expected:** The saved file starts with `%PDF`. Use `wait_timeout` of at least 1200 seconds, because comics take about 2-15 minutes to generate.
+
+---
+
 ### Test 6.6 - Download Data Table Excel Export
 **Tool:** `download_artifact`
 
@@ -969,7 +1061,7 @@ files that already exist.
 
 **Expected:** One subdirectory per notebook. On a second run with
 `skip_existing`, previously downloaded artifacts are reported as skipped
-("already downloaded") and only new artifacts are fetched. A failure on one
+("already downloaded") and only new artifacts are fetched. If a file appears at the target during a download, the completed transfer is discarded and the existing file remains unchanged. A failure on one
 notebook doesn't stop the sweep; result includes per-notebook counts and
 `errored_notebooks`.
 
@@ -1365,6 +1457,7 @@ terminal (not an agent's shell — it refuses non-interactive sessions).
 23. Create flashcards: artifact_type=flashcards, confirm=True
 24. Create quiz: artifact_type=quiz, question_count=2, confirm=True
 25. Create infographic: artifact_type=infographic, confirm=True
+25b. Create comic: artifact_type=comic, comic_style=watercolor, orientation=portrait, confirm=True (about 2-15 minutes; download with wait_timeout=1200)
 26. Create slide deck: artifact_type=slide_deck, confirm=True
 27. Create mind map: artifact_type=mind_map, title="AI Concepts", confirm=True
 28. Download report: artifact_type=report, output_path=/tmp/report.md
@@ -1381,3 +1474,33 @@ terminal (not an agent's shell — it refuses non-interactive sessions).
 39. Delete all sources with confirm=True
 40. Delete notebook [id] with confirm=True
 ```
+
+### Chat deletion
+Verify refusal without confirmation, cancellation in the CLI, and successful deletion on a disposable notebook. Confirm MCP deletion uses its active authenticated client, cached turns are cleared, and a missing acknowledgement produces an error.
+### Experimental source_search
+With the feature disabled, verify a disabled error. Enable it, search using a notebook alias, and verify bounded passages and source attribution. Check that a foreign source filter is rejected and debug logs contain no query or excerpt.
+
+
+## Strict offline test-storage isolation
+
+For development and CI runs that must not access a real NotebookLM login,
+capture the **actual operating-system user home** before changing process
+environment variables. Then set the following:
+
+- NLM_OFFLINE_STRICT=1
+- NLM_OFFLINE_MONITORED_HOME: independently captured, absolute real home
+- NLM_TEST_ISOLATED_ROOT: a **different**, dedicated synthetic directory
+- HOME, USERPROFILE, APPDATA, LOCALAPPDATA, TEMP, TMP, XDG_CONFIG_HOME,
+  XDG_DATA_HOME, XDG_CACHE_HOME, XDG_STATE_HOME, NOTEBOOKLM_MCP_CLI_PATH:
+  directories **inside** that synthetic root
+
+Leave NOTEBOOKLM_E2E and ALLOW_REAL_KEYSTORE **unset** (not the string "0").
+Run pytest with marker selection: not e2e and not wizard_e2e and not real_os_store.
+
+Strict mode refuses a missing/overlapping real-home monitor, any live-test
+markers, or observed changes to the monitored profile directory, including
+normally allowlisted cookie files. The tripwire compares file metadata, not
+credential contents. If an external NotebookLM process rotates cookies while
+the suite runs, the tripwire may fail even when tests are isolated. Investigate
+write ownership; do not disable the guard or attribute changes to tests
+without independent evidence.

@@ -7,19 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Security
+## [0.19.0+devilgod9x.1] - 2026-12-12
+
+Fork release on top of upstream **0.19.0** (jacob-bd/gemini-notebook-mcp-cli). Merges the 151 upstream commits since 2026-10-02 (upstream 0.15.2 through 0.19.0, listed below) and keeps the fork's safety changes. Fork version numbers now use the upstream base plus a `+devilgod9x.N` suffix so they never collide with upstream releases.
+
+### Changed (fork)
+- **uvx launchers now pin the fork's own git tag, not PyPI.** The desktop extension launcher (`desktop-extension/run_server.py`) and the `uvx` snippet from `nlm setup` used `notebooklm-mcp-cli==<version>`. For this fork that either installed upstream's package from PyPI (silently dropping the fork's safety changes) or failed for a fork-only version. They now run `uvx --from git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v<version with + replaced by ->`, e.g. tag `v0.19.0-devilgod9x.1`. That tag must exist on the fork for the launcher to work.
+- **`/health` and `/healthz` no longer need the bearer token.** With `NOTEBOOKLM_MCP_AUTH_TOKEN` set, the two liveness probes still answer `GET`/`HEAD` without a token (they return only status, service name and version) so load balancers and monitors keep working. Every other path, including `/health/`, sub-paths and non-read methods, still requires the token.
+- The non-loopback startup warning no longer says "no built-in authentication" when bearer-token auth is enabled, and the external-bind refusal now points to `NOTEBOOKLM_MCP_AUTH_TOKEN`.
+
+### Fixed (fork)
+- `batch(action="studio")` rejects `comic`/`site` before asking for confirmation, so the user is never asked to approve an operation that cannot run.
+- `pipeline(action="run")` rejects `studio_create` steps whose `artifact_type` is (or a `$VARIABLE` resolves to) `comic`/`site` before any step runs. Before, a saved pipeline could run its earlier steps and then stop at that step.
+- With `NOTEBOOKLM_DISABLE_ROOT_AUTH_MIRROR=1`, saving tokens for the default File-mode profile no longer fails after the merge; the upstream stale-root-mirror check still runs for an existing root `auth.json`.
+- File-mode profile reads keep the fork's profile lock (so `cookies.json` and `metadata.json` are read as a pair) and now use upstream's Windows sharing-violation retry; the fork's own replace-retry helper was dropped in favour of upstream's.
+
+### Security (fork)
 - **Windows plain-text login warning.** `nlm auth storage status` (and `--json`, as `plaintext_warning`) and `nlm doctor` now warn when a profile is in File mode on Windows. The app does not set or check file permissions on Windows, so the saved Google session cookies are readable by any program running as your Windows user and give access to the whole Google account. The warning points to `nlm auth storage set protected`.
 - **New `NOTEBOOKLM_DISABLE_ROOT_AUTH_MIRROR=1` option.** Stops writing the root `auth.json` copy of the default profile in File mode. That copy only exists for old external scripts and doubles the plain-text exposure. It is opt-in so existing scripts keep working, and an already-existing root `auth.json` is not deleted for you.
 
 - **`nlm login profile delete` now also removes the saved browser login.** It used to delete the credentials but leave `chrome-profiles/<name>` and `firefox-profiles/<name>`, which hold a separate, unencrypted, long-lived signed-in Google session. If the browser looks open, the folder is skipped and you are told how to remove it. Behaviour change: deleting a profile now also deletes its browser login.
 - **New `nlm login profile forget-browser <profile>`** removes only the saved browser login and keeps your credentials (`-y` to skip the prompt, `--force` for a stale lock). Headless re-authentication (`nlm auth refresh`) stops working until the next login.
-- **New `nlm auth storage harden` (Windows).** Opt-in: uses `icacls` to remove inherited access from the storage folder and grant only your user and Local System, since Windows ignores `0600`/`0700`. `--dry-run` shows the command; nothing changes on macOS/Linux.
+- **New `nlm auth storage harden` (Windows).** Opt-in: uses `icacls` to remove inherited access from the storage folder and grant full control to your user and Local System, since Windows ignores `0600`/`0700`. Explicit grants another account already has directly on the folder are not removed; check with `icacls` afterwards. `--dry-run` shows the command; nothing changes on macOS/Linux.
 - **Optional bearer-token auth for the HTTP/SSE MCP transports.** Set `NOTEBOOKLM_MCP_AUTH_TOKEN` (16+ characters) and every request must carry `Authorization: Bearer <token>`, so other local processes can no longer use your saved session through the port. Off by default; the server now prints a note on startup saying whether auth is on.
 
-### Fixed
+### Fixed (fork)
 - Docs no longer claim plain-text cookies are always stored with `0600` permissions. That is true on macOS/Linux only; the Windows behaviour is now stated in `AUTHENTICATION.md`, `CLAUDE.md`, `AGENTS.md`, the test plan and the Vietnamese guide.
 
-## [0.16.0] - 2026-10-17
+## [Fork 0.16.0 (devilgod9x)] - 2026-10-17
+
+> Fork-only release, unrelated to upstream's own `0.16.0` (2026-11-04) below.
 
 ### ⚠️ Breaking changes
 - **Pipelines and batch Studio now require explicit confirmation.** Closes the paths that skipped the approval the standalone `notebook_delete` / `studio_create` tools already enforce.
@@ -34,8 +51,390 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reading a File-mode profile now takes the profile lock, and the atomic credential write retries briefly on Windows sharing violations. A refresh or save running at the same time as a request could fail with `PermissionError` (`WinError 5`), which surfaced as a false "authentication failed" error.
 
 ### Changed
-- The desktop extension launcher (`desktop-extension/run_server.py`) and the `uvx` snippet generated by `nlm setup` now pin `notebooklm-mcp-cli` to a specific version instead of letting `uvx` silently fetch whatever is newest on PyPI at launch time. The extension launcher reads its pin from the bundled `manifest.json` so it stays in sync automatically across releases.
+- The desktop extension launcher (`desktop-extension/run_server.py`) and the `uvx` snippet generated by `nlm setup` now pin `notebooklm-mcp-cli` to a specific version (superseded in `0.19.0+devilgod9x.1`: they now pin the fork's git tag) instead of letting `uvx` silently fetch whatever is newest on PyPI at launch time. The extension launcher reads its pin from the bundled `manifest.json` so it stays in sync automatically across releases.
 - The MCP server's background OS-keystore probe thread (used only to offer a one-time "consider Protected mode" notice) is now **disabled by default**, so `notebooklm-mcp` has no non-essential background activity at startup. Opt in with `NOTEBOOKLM_ENABLE_MCP_PROBE=1`.
+
+## [0.19.0] - 2026-12-11
+
+### Added
+
+- Direct per-page **PNG image downloads** for both **comics** and **slide decks** without converting PDFs to images. Both CLI (`nlm download comic` / `nlm download slide-deck` / `nlm download slides`) and MCP (`download_artifact`) now accept `--format png` (`comic_format="png"` / `slide_deck_format="png"`) plus optional 1-based page selection (`--pages 1,3-5` / `pages=[2, 4]`), while keeping PDF and PPTX as defaults. Bulk downloads (`nlm download all` / `download_all_artifacts`) also support `--comic-format png` and `--slide-format png`. MCP PNG responses return `files`, `page_count`, and per-page dimensions and captions for AI visual review.
+- `studio_status` now reports `slide_deck_page_count` alongside `comic_page_count`.
+
+### Changed
+
+- Enhanced the bundled AI skill (`SKILL.md`, `references/studio-prompting-guide.md`, and `references/studio-prompt-examples.md`) with use-case optimization presets for comics and slide decks, a two-step script grounding workflow for tight comic pacing, and the end-to-end visual review-and-revise loop (download native PNGs → inspect for hallucinations, typos, or visual slop → `studio_revise` specific pages/slides → re-download only revised `pages` to verify fixes).
+
+## [0.18.2] - 2026-12-10
+
+### Fixed
+
+- CLI and MCP notebook queries now process Google's response incrementally, reducing peak memory on long queries that repeatedly send the answer and source data. Thanks to [@shamulin-hamnoi](https://github.com/shamulin-hamnoi) for contributing the streaming fix ([#444](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/444), [#314](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/314), [#424](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/424)).
+
+## [0.18.1] - 2026-12-10
+
+### Fixed
+
+- `notebook_query` / `nlm notebook query` now returns an actionable prompt-length error and hint when Google rejects an oversized chat prompt (`INVALID_ARGUMENT` on queries exceeding ~3,500 chars / ~1,000 tokens), suggesting shortening the prompt or adding large context as a text source via `source_add(source_type="text")`.
+
+### Changed
+
+- Updated the bundled skill (`SKILL.md`, `references/interactive-sites-guide.md`, and `references/studio-prompting-guide.md`) with empirically verified prompt-length guidance: keep Gemini Notebook chat prompts and web-pasteable interactive site specs under **~3,500 characters** (below the ~3,800-char web chat paste cap and ~1,000-token chat RPC limit), while noting that direct `studio_create(artifact_type="site")` supports longer briefs (10,000+ chars) when needed.
+
+## [0.18.0] - 2026-12-09
+
+### Added
+
+- Studio **Interactive Sites** (`site`) support: create, monitor, and download standalone single-file HTML web applications generated by Gemini Notebook's Web Craft pipeline (`content_studio_web_craft`). MCP: `studio_create(artifact_type="site", focus_prompt=...)` and `download_artifact(artifact_type="site")`. CLI: `nlm site create`, `nlm create site`, `nlm download site`, and `nlm download all` (HTML sites included). Studio status reports `type: "site"`, `queued` status, unescaped HTML titles, and the saved steering prompt (`custom_instructions`). Google rolls Interactive Sites out per account.
+- Bundled **`references/interactive-sites-guide.md`** skill reference for agents building Interactive Sites: guided-by-default workflow (analyze sources, propose tailored concepts, ask clarifying questions before generating), 7-section structured prompt architecture, bold frontend art-direction principles (distilled from Google's Apache-2.0 `gemini-frontend-design` skill), 8 archetype blueprints (including Connections study games with Web Audio SFX and distractor engineering, Kids Learning Adventures, Educraft Study Guides, and Dark Tech Showcases), revision playbook, and post-download QA & privacy checks.
+
+### Fixed
+
+- `nlm research status` and `nlm status research` now enforce a monotonic wall-clock polling deadline (`max_wait`), validate `--poll-interval >= 1` and `--max-wait >= 0` on both command surfaces, exit immediately when status is no longer `in_progress` (such as `no_research` or `completed`), and pass explicit `--task-id` values verbatim without alias resolution. Thanks to **@insane66613** for spotting the CLI polling deadline issue ([#442](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/442)).
+- Deep Research (`start_research(..., mode="deep")`) now returns the provider's polling and import UUID (`result[1]`) as `task_id` (and preserves the report token as `report_id`), restoring `--auto-import` / `auto_import=True` on deep research runs.
+- Research `--cited-only` / `cited_only=True` now recognizes Google's `[cite: ...]` inline citation markers and fails closed with an actionable error when no importable cited sources are found, instead of silently falling back to importing all sources.
+- `NOTEBOOKLM_COOKIES` environment-authenticated clients now support `auto_import=True` using a stable cookie-fingerprint claim partition while keeping cookie-less test stubs fail-closed.
+- Download error logging no longer prints raw HTML previews at `ERROR` level when interactive artifact parsing fails, logging only the byte count.
+- HTML download redirect detection (`_is_html_login_redirect`) no longer misclassifies standalone downloaded HTML sites as Google sign-in pages.
+
+### Changed
+
+- `batch` and `pipeline` refuse `site` creation; use `studio_create` with confirmation.
+
+## [0.17.0] - 2026-12-08
+
+### Added
+
+- Studio **Comic** support: create, monitor and download comics as PDF. MCP: `studio_create(artifact_type="comic")` with `comic_style` (default, watercolor, kawaii, fantasy), `comic_length` (one_page, medium, long), `orientation` (landscape, portrait), `language`, `focus_prompt` (max 5000 characters) and `source_ids`. CLI: `nlm comic create`, `nlm create comic`, `nlm download comic`. Status reports `comic_url`, `comic_page_count`, the steering prompt and the creation time. Google rolls Comic out per account.
+- Comic **revise**: change, add, delete or reorder individual pages, as the web app does. MCP: `studio_revise` with `slide_instructions` (page changes), `add_pages`, `delete_pages` and `page_order`. CLI: `nlm comic revise <notebook-id> <comic-id>` with `--page`, `--add`, `--delete` and `--order`. A revision creates a new comic and leaves the original unchanged.
+- The bundled skill documents the comic options, the create/poll/download/revise workflow, the limits and advice on writing comic and page-revision prompts.
+
+### Fixed
+
+- Chat transcripts, exports and turn counts follow the server's continuation token, so long conversations are no longer cut off at the first page, and repeated pages cannot produce duplicate turns. Thanks to **@nomadic-frame** ([#434](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/434)).
+- `nlm chats export` prints to stdout verbatim: brackets and emoji codes are kept, lines are not wrapped and JSON output stays valid. Thanks to **@nomadic-frame** ([#436](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/436)).
+- Documentation points to the correct profile cookie files. Thanks to **@icestone0128** ([#433](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/433)).
+- One artifact with an unexpected payload no longer breaks studio status or `download all` for the rest of the notebook.
+- `download_artifact(wait=True)` now waits for slide decks, infographics and videos that are still generating, instead of failing at once. A failed comic generation stops immediately with a clear message.
+- Flashcard sets generated with Google's new card format download as readable text again (JSON and Markdown), including flashcards inside interactive reports, instead of printing the raw data structure.
+- Deleting a studio artifact no longer reports success when the delete failed.
+- The status table styles `queued` artifacts.
+
+### Changed
+
+- `nlm download all` and `download_all_artifacts` include comics, which can be tens of megabytes each.
+- `batch` and `pipeline` refuse comic creation; use `studio_create` with confirmation.
+- The MCP `studio_revise` tool now checks the artifact type and rejects anything other than a slide deck or comic.
+- GitHub Actions now uses `astral-sh/setup-uv` 10.4.2 and `softprops/action-gh-release` 3.0.5. ([#437](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/437), [#438](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/438))
+
+## [0.16.10] - 2026-11-30
+
+### Fixed
+
+- Data table creation falls back to NotebookLM chat when Studio rejects the request. It returns the Excel workbook created for that request, even when other tables are generated in the same notebook. Thanks to @lior-hammer for reporting the issue and to @Majedpro22 for the troubleshooting hints and fallback ([#429](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/429), [#431](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/431), [#432](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/432)).
+- Notes that contain JSON with scalar `children` or `nodes` fields stay in the notes list. Thanks to @FFXFF1 ([#430](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/430)).
+- Chrome login and headless authentication drain browser error output to prevent startup hangs. Startup failures retain the latest 64 KiB of diagnostics, and shutdown waits for Chrome to exit after a force-stop. Thanks to @FFXFF1 ([#428](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/428)).
+- Drive viewer downloads prompt users to sign in again when Google returns a sign-in response or HTTP 401. Each viewer redirect is checked against trusted HTTPS Google hosts before the request is sent. Thanks to @FFXFF1 ([#425](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/425)).
+- CLI/MCP parity checks recognize command groups on Typer 0.29. CI runs the parity and login prompt checks against newer Typer versions. Thanks to @goranai ([#426](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/426), [#427](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/427)).
+
+## [0.16.9] - 2026-11-26
+
+### Added
+
+- Notebook details include original URLs for web, YouTube, and URL-backed PDF sources when NotebookLM supplies them. ([#417](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/417))
+- Query citations expose the provider's passage identifier as optional `chunk_id` metadata. The identifier may repeat or change between queries. ([#418](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/418))
+
+### Fixed
+
+- Firefox login closes cookie database handles promptly, avoids blocking on unread browser output, and waits for a force-stopped Firefox process to exit. ([#423](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/423))
+- Cookie import accepts Chrome's Windows “Copy as cURL (cmd)” format while preserving literal carets in other cURL inputs and keeping the hint for cookie-file arguments. ([#416](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/416))
+- Incremental artifact downloads preserve files another download has already published, including exports saved under a PDF filename. ([#420](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/420))
+- Research status reports when an automatic import is unconfirmed. Automatic import requires the original task ID to match the completed provider task. A durable claim prevents repeat attempts within the same local profile and storage directory. ([#419](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/419))
+
+### Changed
+
+- Offline tests use temporary app-data and storage directories. Strict mode detects changes to real profile storage, and authenticated end-to-end tests require an explicit opt-in. ([#422](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/422))
+- GitHub Actions now uses `astral-sh/setup-uv` 10.4.0 for CI, release checks, and publishing. ([#413](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/413))
+
+### Credits
+
+- Thanks to **@FFXFF1** for the Firefox login fix ([#423](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/423)) and **@goranai** for Windows cURL cookie import ([#416](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/416)).
+- Thanks to **@insane66613** for source URLs ([#417](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/417)), citation IDs ([#418](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/418)), research auto-import ([#419](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/419)), download protection ([#420](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/420)), and test isolation ([#422](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/422)).
+
+## [0.16.8] - 2026-11-25
+
+### Fixed
+
+- Artifact downloads now prompt users to run `nlm login` when Google returns a sign-in page. Synchronous downloads preserve existing files instead of replacing them with sign-in HTML. ([#414](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/414))
+
+### Credits
+
+Thanks to **@FFXFF1** for the fix and regression tests.
+
+## [0.16.7] - 2026-11-23
+
+### Fixed
+
+- Manual login with `nlm login --file` now skips `#` comment lines and reads cookies spread across multiple lines. Commented-out cURL examples are ignored, and cURL imports preserve cookie names that start with `#`. ([#411](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/411), [#412](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/412))
+
+### Credits
+
+Thanks to **@goranai** for reproducing the login bug and contributing the fix and regression tests in [#412](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/412).
+
+## [0.16.6] - 2026-11-21
+
+### Changed
+
+- The `nlm setup` wizard now lists regular Claude Desktop and Relay AI / 3P Claude Desktop as two separate rows, each with its own connected status, instead of one "Claude Desktop" row that asked which profile afterwards. The Claude Code row is now labelled "Claude Code (CLI, terminal)" so it is not mistaken for Desktop's Code tab, which does not read `~/.claude.json` under Relay.
+- When the selected Claude Desktop instance is still running, the wizard now asks you to quit it and continue (or skip that tool) instead of aborting the connection. The write only happens once that instance has quit.
+
+### Fixed
+
+- Setup no longer writes the Relay AI / 3P Claude Desktop config while a Relay session is open. Relay launches the same Claude.app binary, so with no Code session open nothing in the process list said "3P" and the running check missed it; Claude then overwrote the new entry on exit. The check now also reads Relay's `deploymentMode` marker. The wizard also prints a next-step line after connecting Claude Desktop (restart, and launch Relay with `relay-ai claude-app`).
+- `check_firewall_rule()` in the WSL helpers now returns a real `bool`. It used to return the PowerShell output string when the rule existed. Callers only checked truthiness, so behaviour is unchanged, but the return value now matches its `-> bool` annotation, with regression tests ([#410](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/410)).
+
+### Credits
+
+Thanks to **@insane66613** for the narrowly scoped WSL return-type fix and regression tests in [#410](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/410).
+
+## [0.16.5] - 2026-11-14
+
+### Fixed
+
+- `nlm login --file` now prefers the `.google.com` value when a cookie name appears on several Google domains in a Netscape or JSON export, instead of keeping the last entry (often `.youtube.com`). This matches the domain preference already used for browser-exported cookies ([#408](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/408), [#409](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/409)).
+
+### Credits
+
+Thanks to **@goranai** for the precise reproduction and the fix with regression tests in [#409](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/409).
+
+## [0.16.4] - 2026-11-13
+
+### Changed
+
+- `cli/` and `mcp/` now import shared primitives (error types, aliases, credential storage, notices, cookie parsing, and the API client class) through the service layer. A new test fails on any direct `core/` import, so the documented layering rule stays enforced ([#405](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/405)).
+
+### Fixed
+
+- `nlm login` no longer crashes with a bare `AssertionError` at the plain-or-protected storage question on Typer 0.29 and newer. On Typer 0.26 to 0.28 an answer other than 1 or 2 now asks again instead of aborting ([#406](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/406), [#407](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/407)).
+
+### Credits
+
+Thanks to **@renepf** for the login prompt fix and regression tests in [#407](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/407), and to **@Zir0-93** for the layering audit behind [#405](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/405).
+
+## [0.16.3] - 2026-11-11
+
+### Fixed
+
+- Manual login reads cookies from DevTools "Copy as cURL" exports that pass them with `-b`/`--cookie`, including multiline inputs. Previously the whole command became one cookie string, so login failed later with a protocol error. Unrecognized input now fails with a message naming the accepted formats ([#403](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/403), [#404](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/404)).
+
+### Credits
+
+Thanks to **@elijahmuraoka** for the precise reproduction and workaround in [#403](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/403).
+
+
+## [0.16.2] - 2026-11-08
+
+### Fixed
+
+- Treat empty and whitespace-only MCP client config files as empty objects, so setup can initialize them. Malformed JSON and TOML configs remain untouched. `nlm setup list` now marks an unreadable client config with `?` and continues listing the remaining clients. `nlm setup add` and `nlm setup remove` report the affected path with repair instructions instead of ending in a traceback ([#399](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/399), [#400](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/400)).
+- Send the current 9-slot consumer `GenerateFreeFormStreamed` request from the web client for notebook chat, while preserving the Enterprise 3-slot request. Live checks covered fresh conversations, follow-ups, selected sources, and citations across three notebooks; failure handling matched the previous release. Existing five-slot requests also continued to work during verification, so this is a compatibility update rather than a confirmed resolution of a reported production failure ([#398](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/398)).
+
+### Credits
+
+Thanks to **@pengqun** for the setup error-handling fix in [#400](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/400) and the detailed report in [#399](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/399), and to **@saariuslystoned** for the chat request compatibility update in [#398](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/398).
+
+## [0.16.1] - 2026-11-06
+
+### Fixed
+
+- Report missing or malformed notebook source responses as lookup failures instead of treating them as empty notebooks. Studio source discovery now preserves lookup errors, including timeouts, rather than replacing them with a misleading “No sources found” message. Regression tests keep notes at response field 17 separate from sources. These diagnostic improvements do not establish that the reported issue is resolved ([#397](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/397)).
+- Distinguish unknown Google Drive freshness from confirmed stale sources in CLI listing and sync. Report sources skipped during sync instead of implying they were synchronized ([#396](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/396)).
+
+### Credits
+
+Thanks to **@insane66613** for the Drive freshness fix in [#396](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/396), and **@akperkins** for the detailed source-discovery report in [#397](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/397).
+
+## [0.16.0] - 2026-11-04
+
+### Added
+
+- Experimental MCP source passage search, disabled by default. Returns bounded source-attributed excerpts, supports notebook aliases and source filters, and avoids logging queries and passages ([#391](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/391)).
+- Confirmed chat-history deletion through CLI and MCP, using the active MCP connection and clearing its cached conversation ([#392](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/392)). Live testing corrected the deletion payload to match the current web UI.
+
+### Fixed
+
+- Prevent ambiguous-response replay for mutating and unknown RPC requests, including the mixed-use mind-map RPC; preserve safe retries for usage and enterprise listing ([#387](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/387)).
+- Use unique temporary collection names and report unconfirmed cleanup instead of hiding it ([#388](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/388)).
+- Reject ambiguous notebook titles and invalid concurrency, and deduplicate repeated batch targets ([#389](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/389)).
+- Stop authenticated HTML dumps and raw core RPC payload diagnostics ([#390](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/390)). Legacy files are not automatically removed.
+
+### Changed
+
+- Update setup-uv from 10.3.2 to 10.3.3 across CI and release workflows ([#385](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/385)).
+- Document all 55 MCP tools, search activation and limits, deletion semantics, and live release verification.
+
+### Credits
+
+Thanks to **@insane66613** for [#387](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/387), [#388](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/388), [#389](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/389), [#390](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/390), and [#391](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/391), and **@pluginmd** for [#392](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/392).
+
+## [0.15.9] - 2026-11-02
+
+### Fixed
+
+- Cross-notebook queries now preserve each notebook’s citations, cited passages when available, and conversation ID, making answers easier to trace back to their sources ([PR #384](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/384)).
+
+### Changed
+
+- Updated the pinned `astral-sh/setup-uv` GitHub Action from 10.3.0 to 10.3.2 across CI and release workflows, including upstream cache warning fixes and updated uv checksums ([PR #383](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/383)).
+- Updated the pinned `pypa/gh-action-pypi-publish` GitHub Action from 1.14.2 to 1.14.3 for upstream certificate security fixes and runtime dependency hash checking ([PR #382](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/382)).
+
+### Credits
+
+Thanks to **@sushmitxo** for the cross-notebook citation fix in [#384](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/384).
+
+## [0.15.8] - 2026-10-25
+
+### Fixed
+
+- Accept negative Google session IDs in the browser-backed CDP transport and the `f.sid` page fallback, preserving the leading minus sign ([#379](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/379)).
+- Detect Google's signed-out landing page even when Google returns HTTP 200, and report expired authentication before attempting CSRF extraction or writing a misleading page-structure debug dump ([#380](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/380)).
+- Reject file-mode writes copied from a stale root `auth.json` mirror when the canonical default profile contains different cookies. Check under the profile lock, including `force=True` writes, while allowing new login credentials to update both stores ([#381](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/381)).
+
+### Changed
+
+- Added authentication regression tests and documented live verification with isolated credential storage. Live checks confirmed repeated notebook listing through HTTP and CDP, authenticated homepage refresh, signed-out error reporting, and preservation of working credentials after a rejected stale-mirror write. Negative session IDs were verified with regression fixtures because the live session supplied a positive ID.
+
+### Credits
+
+Thanks to **@alexchaifu-ship-it** for reporting the negative session ID bug in [#379](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/379), and **@bradmarshall987** for the detailed authentication reports and reproductions in [#380](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/380) and [#381](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/381).
+
+## [0.15.7] - 2026-10-23
+
+### Fixed
+
+- **`nlm setup add claude-desktop` now writes to the right file on migrated Windows Store installs.** Newer Microsoft Store builds of Claude Desktop move their user data from `%LOCALAPPDATA%\Packages\<package>\LocalCache\Roaming\Claude` to `%LOCALAPPDATA%\Claude-Data\<package>`. We only knew the old path, so `setup add` wrote a config the app never read, and `setup list` read the same file back and showed a false ✓. The resolver now follows the app's own rule: it uses the new folder only when `Claude-Data\<package name, lowercased>` exists as a directory and no `.user-data-back.<package>` marker sits in the old folder. An empty `Claude-Data` folder next to a live old folder keeps the old path, so working installs don't change. `setup list` goes through the same resolver, so it reports the file Claude Desktop actually loads ([#378](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/378)).
+
+### Notes
+
+- Unverified: when the new folder exists with neither a `left` nor a `back` marker, Claude Desktop runs an extra check we haven't read. We treat that case as migrated.
+
+### Credits
+
+Thanks to **@diogoflorencio** for the report and the manual workaround in [#378](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/378).
+
+## [0.15.6] - 2026-10-17
+
+### Fixed
+
+- **Headless sign-in requires a valid notebook API response.** Missing or malformed response payloads no longer validate candidate credentials. A valid response with zero notebooks remains accepted ([PR #374](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/374)).
+- **Background recovery preserves newer saved credentials.** Chromium and Firefox recovery compare the starting credential revision or file-mode authentication state before saving, rejecting stale writes when another process updates the profile ([PR #375](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/375)).
+- **Failed profile saves leave the legacy credential cache unchanged.** The default account's file-mode root cache is updated only after its profile save succeeds ([PR #376](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/376)).
+- **Collection editing works again.** Asking Google for a combined rename plus membership change returned INVALID_ARGUMENT for every edit, including re-sending an unchanged list. `edit_collection` now sends one operation per call (rename, add, remove) carrying only the added or removed notebook IDs. Membership is read before anything is written, and an unknown collection ID raises instead of reporting success ([PR #377](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/377)).
+
+### Changed
+
+- Documented the collections MCP tools (`collection_list`, `collection_create`, `collection_edit`, `collection_set_emoji`, `collection_delete`) in the MCP guide, the README feature table and the bundled skill.
+
+### Credits
+
+Thanks to **@insane66613** for the authentication fixes in [#374](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/374), [#375](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/375) and [#376](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/376), and **@huyluong868** for the collection editing fix in [#377](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/377).
+
+## [0.15.5] - 2026-10-14
+
+### Added
+
+- **Validated HTTP-only refresh.** `nlm auth refresh --http-only --profile <name>` refreshes eligible cookies and page tokens without launching a browser, even when CDP transport is configured. It saves credentials only after a valid authenticated notebook API response, accepts an authenticated account with zero notebooks, and rejects missing or malformed API payloads. This mode cannot renew browser-dependent PSIDTS cookies or revive a fully expired Google login ([PR #370](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/370)).
+- **Account-specific MCP refresh.** `refresh_auth(profile="work")` validates or recovers the requested saved account without switching the active account or replacing another account's MCP client. Calls without a profile preserve the existing behavior ([PR #372](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/372)).
+
+### Fixed
+
+- **Serialized Chromium recovery across processes.** Concurrent CLI and MCP processes use a separate per-profile recovery lock, reuse newer validated credentials, and fail safely on lock timeout instead of launching competing browsers ([PR #369](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/369)).
+- **Bounded automatic browser recovery.** Automatic attempts have a per-profile, per-process cooldown (900 seconds by default) and failure ceiling (3 by default). Concurrent callers share one active attempt and its refreshed tokens, with a bounded 60-second wait. Changed credential revisions or file-mode cookies reset the budget; success clears failures. Explicit CLI/MCP refresh commands bypass these limits. Configure the limits through `NOTEBOOKLM_AUTH_RECOVERY_COOLDOWN_SECONDS` and `NOTEBOOKLM_AUTH_MAX_HEADLESS_FAILURES`; 0 disables the corresponding limit ([PR #371](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/371)).
+- HTTP-only refresh now returns a non-secret typed service result and translates failures into service-layer errors.
+
+### Changed
+
+- Updated authentication, CLI/MCP documentation and the bundled skill with refresh modes, account targeting, recovery limits, and their limitations.
+- Updated the pinned `astral-sh/setup-uv` GitHub Action from 10.2.0 to 10.3.0 in CI, publishing and release checks ([PR #373](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/373)).
+
+### Removed
+
+- Nothing removed.
+
+### Credits
+
+Thanks to **@insane66613** for the authentication improvements in [#369](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/369), [#370](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/370), [#371](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/371) and [#372](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/372), and **@dependabot** for [#373](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/373).
+
+## [0.15.4] - 2026-10-06
+
+> Windows CI validation, ephemeral CDP port fallback, actionable headless refresh diagnostics, atomic concurrency for aliases and tags, bounded query concurrency, and MCP server version caching.
+> Community release: twelve pull requests from one contributor (see Credits below).
+
+### Added
+
+- **Full test suite runs on Windows in CI.** Added native `windows-latest` runner to GitHub Actions CI, validating test suites on both Windows and Ubuntu to ensure cross-platform portability. Timeout assertions in the tests now tolerate float rounding on Windows (test-only change). ([PR #353](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/353)).
+- **Ephemeral CDP port fallback.** Headless and managed browser authentication now detect when candidate DevTools ports (e.g., 9222, 9223) are occupied or conflicting, automatically falling back to an OS-assigned ephemeral port (`port=0`). ([PR #355](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/355)).
+- **Actionable headless refresh diagnostics.** When run with explicit error raising (`nlm auth refresh` or `raise_on_error=True`), headless authentication now surfaces actionable, safe `AuthenticationError` diagnostics across all failure stages (missing managed profile, browser launch or DevTools websocket errors, signed-out saved profile, page load timeout, missing cookies, or candidate credential rejection by NotebookLM) with clear recovery hints to run `nlm login`. The saved Firefox profile path reports its own failures too, and when several browser backends are tried, the preferred backend's failure is the one shown. Background auto-recovery preserves existing best-effort behavior. ([PR #363](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/363), [PR #364](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/364)).
+
+### Fixed
+
+- **Atomic concurrent updates for aliases and tags.** Writing to `aliases.json` and updating notebook tags now use atomic write replacements and file locking, preventing race conditions and file corruption when multiple CLI commands or MCP tools write concurrently. An unexpected `aliases.json` layout resets to empty instead of crashing, and alias reads still work when the config folder is read-only. ([PR #354](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/354), [PR #359](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/359)).
+- **Managed browser cleanly closes before profile reset.** `nlm login --clear` and reset flows now terminate owned browser processes and release file locks before deleting profile storage, preventing `ResourceWarning` and file lock conflicts on Windows. ([PR #360](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/360)).
+- **Bounded async query concurrency.** The chat and query service now limits how many async queries (`notebook_query_start`) can run at once. The default is 8; set `NOTEBOOKLM_ASYNC_QUERY_MAX_INFLIGHT` to change it (minimum 1). Starting a query beyond the limit returns a retryable "too many running" error. Finished queries free their slot, and so does a query whose worker thread fails to start. ([PR #358](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/358)).
+- **CLI auth validation policy aligned with MCP.** CLI login check now aligns with MCP auth policy, properly distinguishing transient network/timeout errors from genuine authentication expiry to prevent false alarms, while caching notebook counts across validation steps. ([PR #356](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/356)).
+- **Isolated concurrent artifact temp files.** Artifact downloads now use isolated, unique temporary filenames per download stream, preventing race conditions or file collision when downloading multiple artifacts simultaneously. Downloaded files keep normal permissions (your umask decides, not owner-only), and the temp file is removed even if a download is cancelled or interrupted. ([PR #357](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/357)).
+- **MCP server info caches PyPI version checks.** `server_info()` in the MCP server now caches PyPI version lookups (24 hours for successful lookups, 5 minutes for failures) behind a thread lock, eliminating up to two seconds of network latency on status and capability checks. ([PR #361](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/361)).
+- **Semantic package version comparison.** CLI update checks and MCP `server_info()` now parse versions using PEP 440 via `packaging.version.Version`, properly handling prereleases (`rc`, `dev`) and local version identifiers. ([PR #362](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/362)).
+- **Plan usage error clarity.** Usage errors now include the account's plan identifier when Gemini Notebook returns no usage windows, rather than implying usage is unavailable only for Enterprise/Workspace accounts ([Issue #352](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/352)).
+
+### Changed
+
+- Updated skill references and authentication documentation with details on headless refresh diagnostics and ephemeral CDP port fallback.
+
+### Removed
+
+- Nothing removed.
+
+### Credits
+
+Big thanks to **@insane66613** for all twelve pull requests in this release: [#353](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/353), [#354](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/354), [#355](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/355), [#356](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/356), [#357](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/357), [#358](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/358), [#359](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/359), [#360](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/360), [#361](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/361), [#362](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/362), [#363](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/363) and [#364](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/364).
+
+## [0.15.3] - 2026-10-05
+
+> Browser login waits for real sign-in, saved-session checks reject anonymous cookies, and YouTube sources return their URLs.
+
+### Added
+
+- Nothing added.
+
+### Fixed
+
+- **A fresh login no longer closes the browser before sign-in.** `nlm login` now waits for signed-in Google cookies and the app's CSRF token before saving credentials or reporting success. An anonymous landing page and its `NID` cookie cannot finish login. If sign-in times out, no anonymous credentials replace your saved session. Verified with a fresh profile on the reporting Mac: the browser stayed open until sign-in, then saved a usable session and closed normally ([Issue #350](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/350)).
+- **Broken saved sessions no longer trap users behind "Authentication valid."** Live authentication checks require the actual CSRF field or confirmation through the notebook API. Session IDs and unrelated `at=` text are no longer mistaken for CSRF tokens, and offline checks reject anonymous cookie sets even when they were saved recently. An API authentication rejection now reaches login validation instead of being hidden behind "network slow"; genuine network failures remain inconclusive.
+- **YouTube sources return their URLs.** Source listing and source content retrieval now read YouTube URLs from `metadata[5][0]` when the usual web URL slot is empty. Existing web-source extraction is preserved. Verified through the CLI and live MCP source tools; MCP responses retain their existing fields. Thanks to **@maxdata** for the fix and captured response examples ([PR #349](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/349)).
+
+### Changed
+
+- The README features the latest [Claude Cowork & Interactive Reports walkthrough](https://www.youtube.com/watch?v=UXxqTpNNGt0), alongside the Codex setup demo.
+- Authentication docs and the bundled skill explain real sign-in detection, recovery with the same profile, and the distinction between CLI source URLs and the current MCP response fields.
+
+### Removed
+
+- Nothing removed.
+
+## [0.15.2] - 2026-10-04
+
+> Research auto-import that waits out a slow start, a Windows credential-lock fix, and a `/healthz` alias for monitors that expect one.
+> Community release: two of these changes come from **@insane66613**.
+
+### Added
+
+- **The HTTP server answers `/healthz`, too.** Reverse proxies, tunnel monitors, and service supervisors that probe the conventional `/healthz` path used to get a 404 from `notebooklm-mcp --transport http` even when the server was healthy. `/health` is unchanged and `/healthz` returns the same response. Thanks to **@insane66613** ([PR #347](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/347)).
+
+### Fixed
+
+- **Windows credentials survive a transient file lock.** File-mode auth lets readers work without locks while a writer replaces credential files atomically, and on Windows a reader holding the file can briefly make the read or the final replace fail with a sharing violation. Ordinary CLI and MCP access could then fail authentication or quietly skip a credential save. Reads (root token cache, profile cookies, metadata) and the atomic replace now retry a few times, only for `PermissionError` and only on Windows; macOS and Linux still make a single attempt. Verified on Windows 11 against the repo's own concurrency test: 13 of 25 runs hit the bug before the fix, 0 of 25 after. Thanks to **@insane66613** ([PR #348](https://github.com/jacob-bd/gemini-notebook-mcp-cli/pull/348)).
+- **`research start --auto-import` no longer gives up when the task isn't visible yet.** Right after a research task starts, the first status poll can come back empty for a moment. That was treated as "no research", so auto-import skipped the import and printed "Research may have timed out or failed" even though the research completed and found sources. While waiting on a known task ID, an empty poll is now retried for a short window (90 seconds at most, never past the caller's max wait) before concluding the task really isn't there. Single checks (`--max-wait 0`) and polls without a task ID behave as before. Reported by **@megaboy81-boop**, whose diagnosis pointed straight at the polling loop ([Issue #346](https://github.com/jacob-bd/gemini-notebook-mcp-cli/issues/346)).
 
 ## [0.15.1] - 2026-10-02
 

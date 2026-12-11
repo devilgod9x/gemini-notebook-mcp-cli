@@ -104,14 +104,21 @@ cookies. Runs a headless-browser pass against the saved profile — no user
 interaction — which keeps an unattended session (cron/launchd) alive without
 an interactive `nlm login`. Exits non-zero if the refresh fails.
 
+`--http-only` refreshes eligible cookies and page tokens over HTTP, even when
+CDP transport is configured. It cannot renew browser-dependent PSIDTS cookies
+or revive a fully expired login. Explicit refresh bypasses automatic recovery
+cooldown and failure limits.
+
 ```bash
 nlm auth refresh
 nlm auth refresh --profile work
+nlm auth refresh --http-only
 ```
 
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--profile` | `-p` | Profile to refresh (default: the configured default profile) |
+| `--http-only` | | Force HTTP transport without launching a browser; validate before saving |
 
 **Example:**
 ```bash
@@ -352,6 +359,10 @@ nlm source list <notebook-id> [OPTIONS]
 When freshness is skipped, `stale`/`is_stale` is `null` (unknown), not
 `false` (fresh).
 
+Source listing JSON includes `url` for web and YouTube sources. The current MCP
+`source_list_drive` and `source_get_content` responses omit this field; use the
+CLI when an original source URL is needed.
+
 ### nlm source add
 
 Add a source to a notebook.
@@ -402,6 +413,8 @@ nlm source get <source-id> [OPTIONS]
 |--------|-------|-------------|
 | `--profile` | `-p` | Use specific profile |
 
+`nlm source get <source-id> --json` includes the original web or YouTube `url`.
+
 ### nlm source describe
 
 Get AI-generated source summary with keywords.
@@ -441,7 +454,11 @@ nlm source stale <notebook-id> [OPTIONS]
 
 ### nlm source sync
 
-Sync Drive sources with latest content.
+Sync Drive sources with latest content. Without explicit source IDs, only confirmed
+stale sources eligible for automatic sync are selected. The command reports
+sources with unknown freshness and stale sources that cannot sync automatically,
+including when other sources are synced successfully. Explicit source IDs bypass
+the freshness selection.
 
 ```bash
 nlm source sync <notebook-id> [OPTIONS]
@@ -538,7 +555,7 @@ nlm research import <notebook-id> <task-id> [OPTIONS]
 
 All generation commands share `--confirm`, `--source-ids`, and `--profile`.
 The `--language` option is available for audio, report, slides, infographic,
-video, and data-table.
+comic, site, video, and data-table.
 
 | Option | Short | Description |
 |--------|-------|-------------|
@@ -575,7 +592,7 @@ nlm report create <notebook-id> [OPTIONS]
 
 | Option | Values | Default |
 |--------|--------|---------|
-| `--format` | `"Briefing Doc"`, `"Study Guide"`, `"Blog Post"`, `"Create Your Own"` | `"Briefing Doc"` |
+| `--format` | `"Briefing Doc"`, `"Study Guide"`, `"Blog Post"`, `"Create Your Own"`, `"Interactive"` | `"Briefing Doc"` |
 | `--prompt` | Custom prompt (required for "Create Your Own") | |
 
 ### nlm quiz create
@@ -644,6 +661,23 @@ nlm slides revise <artifact-id> --slide "1 Make the title larger" --confirm
 `--slide` is repeatable and uses `"<1-based slide number> <instruction>"`.
 The original deck is unchanged.
 
+### nlm comic revise
+
+Change, add, delete or reorder comic pages and create a new comic.
+
+```bash
+nlm comic revise <notebook-id> <comic-id> --page "2 Make it night time" --confirm
+```
+
+| Option | Value |
+|--------|-------|
+| `--page` | `"<page> <instruction>"`, repeatable |
+| `--add` | `"<after page> <instruction>"`, `0` = at the start, repeatable |
+| `--delete` | Page numbers, e.g. `2,5` |
+| `--order` | Every kept page in its new order, e.g. `3,1,2` |
+
+Page numbers start at 1 and refer to the current comic. The original is unchanged.
+
 ### nlm infographic create
 
 Generate infographic.
@@ -658,6 +692,47 @@ nlm infographic create <notebook-id> [OPTIONS]
 | `--detail` | `concise`, `standard`, `detailed` | `standard` |
 | `--style` | `auto_select`, `sketch_note`, `professional`, `bento_grid`, `editorial`, `instructional`, `bricks`, `clay`, `anime`, `kawaii`, `scientific` | `auto_select` |
 | `--focus` | Focus text/topic | |
+
+### nlm comic create
+
+Generate a comic (PDF). Generation takes about 2-15 minutes. Comics are rolled
+out per Google account; if the account does not have Comic yet, the error says so.
+
+```bash
+nlm comic create <notebook-id> [OPTIONS]
+```
+
+| Option | Values | Default |
+|--------|--------|---------|
+| `--style` | `default`, `watercolor`, `kawaii`, `fantasy` | `default` |
+| `--length` | `one_page`, `medium`, `long` | `medium` |
+| `--orientation`, `-o` | `landscape`, `portrait` (`square` is rejected) | `landscape` |
+| `--language` | BCP-47 code | `NOTEBOOKLM_HL` or `en` |
+| `--focus` | Focus text/topic (no `-f` short flag) | |
+| `--source-ids`, `-s` | Comma-separated source IDs | all sources |
+
+Download the PDF with `nlm download comic <notebook-id> --id <comic-id>` or per-page PNG images with `nlm download comic <notebook-id> --id <comic-id> --format png [--pages 1,3-5]` after `nlm studio status` shows it completed.
+
+### nlm site create
+
+Generate an interactive site / self-contained HTML web application. Generation
+takes about 2–5 minutes and requires an adult (18+) Google account. Sites
+cannot be edited in place — revisions create a new site from scratch and should
+pass a full cumulative brief in `--focus`.
+
+```bash
+nlm site create <notebook-id> --focus "Detailed creative UX brief..." [OPTIONS]
+```
+
+| Option | Values | Default |
+|--------|--------|---------|
+| `--focus`, `-f` | Detailed creative UX/design brief (**REQUIRED**) | |
+| `--language` | BCP-47 code | `NOTEBOOKLM_HL` or `en` |
+| `--source-ids`, `-s` | Comma-separated source IDs | all sources |
+| `--confirm`, `-y` | Skip confirmation prompt | `false` |
+
+Download the standalone HTML with `nlm download site <notebook-id> --id <site-id> -o app.html`
+after `nlm studio status` shows it completed.
 
 ### nlm video create
 
@@ -744,7 +819,7 @@ nlm download <type> <notebook-id> [OPTIONS]
 ```
 
 **Available types:** `audio`, `video`, `report`, `mind-map`, `slide-deck`,
-`infographic`, `quiz`, `flashcards`, `data-table`, `file`
+`infographic`, `comic` (PDF; wait 2-15 minutes after creation), `site` (HTML; wait 2-5 minutes after creation), `quiz`, `flashcards`, `data-table`, `file`
 
 | Option | Description |
 |--------|-------------|
@@ -758,6 +833,7 @@ nlm download audio <nb-id> --output podcast.m4a
 nlm download video <nb-id> --output video.mp4
 nlm download report <nb-id> --output report.md
 nlm download file <nb-id> --id <artifact-id> --output export.bin
+nlm download site <nb-id> --id <artifact-id> --output app.html
 nlm download quiz <nb-id> --output quiz.html --format html
 nlm download flashcards <nb-id> --output cards.json --format json
 ```
@@ -1024,6 +1100,20 @@ nlm chats to-note <notebook-id> <conversation-id> [OPTIONS]
 |--------|-------|-------------|
 | `--turn` | `-t` | 1-indexed turn to save (default: entire chat) |
 | `--title` | | Note title |
+| `--json` | | Output raw JSON |
+
+### nlm chats delete
+
+Permanently delete all server-side chat history for a notebook. The command
+prompts for confirmation unless `--confirm` is supplied.
+
+```bash
+nlm chats delete <notebook-id-or-title> [OPTIONS]
+```
+
+| Option | Short | Description |
+|--------|-------|-------------|
+| `--confirm` | `-y` | Skip the interactive confirmation |
 | `--json` | | Output raw JSON |
 | `--profile` | `-p` | Use specific profile |
 

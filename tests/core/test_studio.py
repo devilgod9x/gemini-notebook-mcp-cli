@@ -6,7 +6,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from notebooklm_tools.core.base import BaseClient
-from notebooklm_tools.core.studio import StudioMixin
+from notebooklm_tools.core.studio import StudioMixin, classify_artifact_kind
+from notebooklm_tools.core.utils import parse_timestamp
 
 
 class TestStudioMixinImport:
@@ -609,3 +610,457 @@ def test_poll_studio_status_classifies_type4_subtypes():
 
     types = {a["artifact_id"]: a["type"] for a in artifacts}
     assert types == {"f-1": "flashcards", "q-1": "quiz", "mm-1": "mind_map"}
+
+
+# =============================================================================
+# Comic (type 12): create payload, status, classification, poll isolation
+# =============================================================================
+
+_COMIC_OPTIONS = [
+    "steer",  # 0 steering prompt
+    "en",  # 1 language
+    1,  # 2 style (watercolor)
+    None,  # 3 unknown
+    None,  # 4 unknown
+    None,  # 5 unknown
+    True,  # 6 portrait
+    3,  # 7 length (long)
+    None,  # 8 unknown
+]
+
+
+def _raw_comic(artifact_id="c-1", status=3, payload="absent", type_code=12):
+    """Raw poll entry for a comic; ``payload`` replaces index 38 when given."""
+    entry = [artifact_id, "Comic", type_code, [["src-1"]], status] + [None] * 34
+    if payload != "absent":
+        entry[38] = payload
+    return entry
+
+
+def _poll_with(raw_entries):
+    mixin = StudioMixin(cookies={"test": "cookie"}, csrf_token="test")
+    mixin._call_rpc = MagicMock(return_value=[raw_entries])
+    return mixin.poll_studio_status("nb-1")
+
+
+class TestCreateComicPayload:
+    def _create(self, **kwargs):
+        mixin = StudioMixin(cookies={"test": "cookie"}, csrf_token="test")
+        mixin._call_rpc = MagicMock(return_value=[["c-new", None, 12, None, 2]])
+        result = mixin.create_comic("nb-1", ["src-1", "src-2"], **kwargs)
+        return mixin, result
+
+    def test_payload_golden(self):
+        mixin, result = self._create(
+            comic_style_code=1,
+            comic_length_code=3,
+            portrait=True,
+            language="en",
+            focus_prompt="steer",
+        )
+
+        params = mixin._call_rpc.call_args[0][1]
+        assert params[0] == [2]
+        assert params[1] == "nb-1"
+        content = params[2]
+        assert len(content) == 39
+        assert content[2] == 12
+        assert content[3] == [[["src-1"]], [["src-2"]]]
+        for index in range(4, 38):
+            assert content[index] is None, index
+        assert content[38] == [_COMIC_OPTIONS, ""]
+
+        assert result == {
+            "artifact_id": "c-new",
+            "notebook_id": "nb-1",
+            "type": "comic",
+            "status": "queued",
+            "style": "watercolor",
+            "length": "long",
+            "orientation": "portrait",
+            "language": "en",
+        }
+
+    def test_defaults_send_none_prompt_and_landscape(self):
+        mixin, result = self._create(language="en")
+
+        content = mixin._call_rpc.call_args[0][1][2]
+        options = content[38][0]
+        assert options[0] is None  # empty prompt -> None
+        assert options[2] == 6  # Default style
+        assert options[6] is False  # landscape
+        assert options[7] == 2  # medium
+        assert result["style"] == "default"
+        assert result["length"] == "medium"
+        assert result["orientation"] == "landscape"
+
+    def test_sources_default_to_all_notebook_sources(self):
+        mixin = StudioMixin(cookies={"test": "cookie"}, csrf_token="test")
+        mixin._get_all_source_ids = MagicMock(return_value=["s-a"])
+        mixin._call_rpc = MagicMock(return_value=[["c-1", None, None, None, 1]])
+
+        mixin.create_comic("nb-1", language="en")
+
+        mixin._get_all_source_ids.assert_called_once_with("nb-1")
+        assert mixin._call_rpc.call_args[0][1][2][3] == [[["s-a"]]]
+
+    def test_no_sources_raises(self):
+        mixin = StudioMixin(cookies={"test": "cookie"}, csrf_token="test")
+        mixin._get_all_source_ids = MagicMock(return_value=[])
+        mixin._call_rpc = MagicMock()
+
+        with pytest.raises(ValueError, match="No sources found"):
+            mixin.create_comic("nb-1", language="en")
+        mixin._call_rpc.assert_not_called()
+
+    def test_empty_result_returns_none(self):
+        mixin = StudioMixin(cookies={"test": "cookie"}, csrf_token="test")
+        mixin._call_rpc = MagicMock(return_value=None)
+
+        assert mixin.create_comic("nb-1", ["s"], language="en") is None
+
+
+class TestComicStatusAndExtraction:
+    def test_comic_steering_prompt_reported_as_custom_instructions(self):
+        options = ["Explain the paradox", "en", 1, None, None, None, False, 2, 1]
+
+        (artifact,) = _poll_with([_raw_comic(payload=[options, "Title", [], None])])
+
+        assert artifact["custom_instructions"] == "Explain the paradox"
+
+    def test_comic_created_at_uses_creation_slot_not_completion(self):
+        raw = _raw_comic(payload=[_COMIC_OPTIONS, "", [], None])
+        raw[10] = [1796775039, 0]  # completion
+        raw[15] = [1796774274, 0]  # creation
+
+        (artifact,) = _poll_with([raw])
+
+        assert artifact["created_at"] == parse_timestamp([1796774274, 0])
+
+    def test_comic_url_and_page_count_extracted(self):
+        pages = [[["https://lh3.example/p1", 2688, 1512], "cap", "text"]] * 5
+        payload = [_COMIC_OPTIONS, "", pages, "https://contribution.example/download?id=1"]
+
+        (artifact,) = _poll_with([_raw_comic(payload=payload)])
+
+        assert artifact["type"] == "comic"
+        assert artifact["status"] == "completed"
+        assert artifact["comic_url"] == "https://contribution.example/download?id=1"
+        assert artifact["comic_page_count"] == 5
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            None,
+            [],
+            [_COMIC_OPTIONS],
+            [_COMIC_OPTIONS, "", [None, [[]]], None],
+            [_COMIC_OPTIONS, "", "not-a-list", 42],
+        ],
+        ids=["none", "empty", "options-only", "truncated-pages", "wrong-types"],
+    )
+    def test_truncated_comic_payload_never_raises(self, payload):
+        (artifact,) = _poll_with([_raw_comic(payload=payload)])
+
+        assert artifact["type"] == "comic"
+        assert artifact["comic_url"] is None
+
+    def test_malformed_comic_next_to_audio_and_slide_deck(self):
+        audio = [
+            "a-1",
+            "Audio",
+            1,
+            [],
+            3,
+            None,
+            [None, ["", 2, None, [["src-1"]], "en", True, 1]],
+        ]
+        slide_deck = [
+            "s-1",
+            "Deck",
+            8,
+            [],
+            3,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            [[None, "en", 1, 3]],
+        ]
+        malformed = ["c-bad", "Comic", 12, None, None]
+
+        artifacts = _poll_with([audio, malformed, slide_deck])
+
+        by_id = {a["artifact_id"]: a for a in artifacts}
+        assert set(by_id) == {"a-1", "c-bad", "s-1"}
+        assert by_id["a-1"]["type"] == "audio"
+        assert by_id["s-1"]["type"] == "slide_deck"
+        assert by_id["c-bad"]["type"] == "comic"
+        assert by_id["c-bad"]["status"] == "unknown"
+
+    def test_per_artifact_exception_isolated_with_minimal_entry(self, caplog):
+        # An unhashable type code makes the type-name lookup raise TypeError.
+        bad = ["c-broken", "Broken", [12], None, 3]
+        good = _raw_comic(artifact_id="c-good", status=3, payload=None)
+
+        with caplog.at_level("DEBUG", logger="notebooklm_mcp.api"):
+            artifacts = _poll_with([bad, good])
+
+        by_id = {a["artifact_id"]: a for a in artifacts}
+        assert by_id["c-broken"] == {
+            "artifact_id": "c-broken",
+            "title": "Broken",
+            "type": "unknown",
+            "status": "unknown",
+            "created_at": None,
+            "custom_instructions": None,
+            "source_ids": [],
+            "visual_style_prompt": None,
+            "audio_url": None,
+            "video_url": None,
+            "infographic_url": None,
+            "slide_deck_url": None,
+            "slide_deck_page_count": None,
+            "comic_url": None,
+            "comic_page_count": None,
+            "download_filename": None,
+            "mime_type": None,
+            "report_content": None,
+            "report_prompt": None,
+            "report_language": None,
+            "report_elements": None,
+            "flashcard_count": None,
+            "duration_seconds": None,
+        }
+        assert by_id["c-good"]["type"] == "comic"
+        assert any("Could not parse studio artifact" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize(
+        ("status", "expected"),
+        [
+            (1, "in_progress"),
+            (2, "queued"),
+            (3, "completed"),
+            (4, "failed"),
+            (5, "suggested"),
+            (9, "unknown"),
+        ],
+    )
+    def test_comic_status_codes(self, status, expected):
+        assert (
+            StudioMixin(cookies={"test": "cookie"}, csrf_token="test")._normalize_studio_status(
+                _raw_comic(status=status)
+            )
+            == expected
+        )
+
+    def test_type_2_status_2_stays_unknown(self):
+        raw = ["r-1", "Report", 2, [], 2]
+        mixin = StudioMixin(cookies={"test": "cookie"}, csrf_token="test")
+        assert mixin._normalize_studio_status(raw) == "unknown"
+
+    def test_classify_comic(self):
+        assert classify_artifact_kind(_raw_comic()) == "comic"
+
+    @pytest.mark.parametrize(
+        ("subtype", "expected_poll", "expected_classify"),
+        [
+            (None, "flashcards", "flashcards"),
+            (1, "flashcards", "flashcards"),
+            (2, "quiz", "quiz"),
+            (4, "mind_map", "mind_map"),
+            (99, "flashcards", "unsupported"),
+        ],
+    )
+    def test_type4_subtype_regression(self, subtype, expected_poll, expected_classify):
+        raw = _raw_type4_artifact("t4-1", "Interactive", 4)
+        raw[9] = ["", [subtype, None, None, "en"]]
+        assert _poll_with([raw])[0]["type"] == expected_poll
+        assert classify_artifact_kind(raw) == expected_classify
+
+
+class TestDeleteStudioArtifactFallback:
+    def test_standard_delete_failure_for_non_mind_map_returns_false(self):
+        mixin = StudioMixin(cookies={"test": "cookie"}, csrf_token="test")
+        mixin._call_rpc = MagicMock(side_effect=RuntimeError("rejected"))
+        mixin.list_mind_maps = MagicMock(return_value=[{"mind_map_id": "mm-1"}])
+        mixin.delete_mind_map = MagicMock(return_value=True)
+
+        assert mixin.delete_studio_artifact("comic-1", notebook_id="nb-1") is False
+        mixin.delete_mind_map.assert_not_called()
+
+    def test_standard_delete_failure_for_mind_map_still_falls_back(self):
+        mixin = StudioMixin(cookies={"test": "cookie"}, csrf_token="test")
+        mixin._call_rpc = MagicMock(side_effect=RuntimeError("rejected"))
+        mixin.list_mind_maps = MagicMock(return_value=[{"mind_map_id": "mm-1"}])
+        mixin.delete_mind_map = MagicMock(return_value=True)
+
+        assert mixin.delete_studio_artifact("mm-1", notebook_id="nb-1") is True
+        mixin.delete_mind_map.assert_called_once_with("nb-1", "mm-1")
+
+    def test_listing_failure_is_not_a_false_success(self):
+        mixin = StudioMixin(cookies={"test": "cookie"}, csrf_token="test")
+        mixin._call_rpc = MagicMock(side_effect=RuntimeError("rejected"))
+        mixin.list_mind_maps = MagicMock(side_effect=RuntimeError("list failed"))
+        mixin.delete_mind_map = MagicMock(return_value=True)
+
+        assert mixin.delete_studio_artifact("comic-1", notebook_id="nb-1") is False
+        mixin.delete_mind_map.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("args", "changes"),
+    [
+        (([(1, "night")], [], None), [[[1, "night"]]]),
+        (([], [], [0, 2]), [None, None, [0, 2]]),
+        (([], ["new"], [0, -1]), [None, [["new"]], [0, -1]]),
+        (([(2, "green")], ["new"], [0, 1, -1, 2]), [[[2, "green"]], [["new"]], [0, 1, -1, 2]]),
+    ],
+)
+def test_revise_comic_matches_captured_wire_format(args, changes):
+    client = StudioMixin.__new__(StudioMixin)
+    client._call_rpc = MagicMock(return_value=[["c-2", "Title", 12, None, 1]])
+
+    result = client.revise_comic("c-1", *args)
+
+    rpc_id, params = client._call_rpc.call_args.args
+    assert rpc_id == "KmcKPe"
+    assert params == [
+        [2, None, None, [1] + [None] * 9 + [[1]], [[1, 25, 4, 8, 10, 14, 2, 3, 6]]],
+        "c-1",
+        changes,
+    ]
+    assert result["artifact_id"] == "c-2"
+
+
+class TestInteractiveSiteCore:
+    """Tests for interactive site (type 10, text/html) creation and status parsing."""
+
+    def test_create_site_wire_payload(self):
+        client = StudioMixin.__new__(StudioMixin)
+        client._call_rpc = MagicMock(return_value=[["site-1", "My App", 10, None, 2]])
+
+        result = client.create_site(
+            "nb-1",
+            source_ids=["src-1", "src-2"],
+            language="es",
+            focus_prompt="Build a playful interactive science lab",
+        )
+
+        rpc_id, params, path = client._call_rpc.call_args.args
+        assert rpc_id == client.RPC_CREATE_STUDIO
+        assert path == "/notebook/nb-1"
+        assert params[0] == [2]
+        assert params[1] == "nb-1"
+        content = params[2]
+        assert len(content) == 25
+        assert content[2] == 10
+        assert content[3] == [[["src-1"]], [["src-2"]]]
+        assert content[24] == [
+            None,
+            None,
+            None,
+            None,
+            None,
+            [1, "Build a playful interactive science lab", "es", True],
+        ]
+        assert result == {
+            "artifact_id": "site-1",
+            "notebook_id": "nb-1",
+            "type": "site",
+            "status": "queued",
+            "language": "es",
+        }
+
+    def test_create_site_requires_sources(self):
+        client = StudioMixin.__new__(StudioMixin)
+        client._get_all_source_ids = MagicMock(return_value=[])
+
+        with pytest.raises(ValueError, match="No sources found"):
+            client.create_site("nb-1", focus_prompt="Build an app")
+
+    def test_poll_studio_status_parses_site_prompt_status_and_unescapes_title(self):
+        client = StudioMixin.__new__(StudioMixin)
+        raw_site = [None] * 38
+        raw_site[0] = "site-1"
+        raw_site[1] = "Math &amp; Brain Arcade"
+        raw_site[2] = 10
+        raw_site[3] = [[["src-1"], None, 5]]
+        raw_site[4] = 3
+        raw_site[10] = [1796784557, 0]
+        raw_site[24] = [
+            "Math__amp__Brain_Arcade.html",
+            "text/html",
+            "https://drive.google.com/viewer/upload?ds=abc",
+            "https://contribution.usercontent.google.com/download?c=xyz",
+            None,
+            [1, "Build a vibrant kids arcade web app", "en", True],
+        ]
+
+        raw_queued = [None] * 25
+        raw_queued[0] = "site-2"
+        raw_queued[1] = "Pending Site"
+        raw_queued[2] = 10
+        raw_queued[4] = 2
+        raw_queued[24] = [
+            "Pending_Site.html",
+            "text/html",
+            None,
+            None,
+            None,
+            [1, "Build another app", "en", True],
+        ]
+
+        raw_xlsx = [None] * 25
+        raw_xlsx[0] = "xlsx-1"
+        raw_xlsx[1] = "Table"
+        raw_xlsx[2] = 10
+        raw_xlsx[4] = 3
+        raw_xlsx[24] = [
+            "table.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "https://drive.google.com/viewer/upload?ds=tbl",
+        ]
+
+        client._call_rpc = MagicMock(return_value=[[raw_site, raw_queued, raw_xlsx]])
+
+        artifacts = client.poll_studio_status("nb-1")
+        by_id = {a["artifact_id"]: a for a in artifacts}
+
+        assert by_id["site-1"]["type"] == "site"
+        assert by_id["site-1"]["title"] == "Math & Brain Arcade"
+        assert by_id["site-1"]["status"] == "completed"
+        assert by_id["site-1"]["custom_instructions"] == "Build a vibrant kids arcade web app"
+        assert by_id["site-1"]["download_filename"] == "Math__amp__Brain_Arcade.html"
+        assert by_id["site-1"]["mime_type"] == "text/html"
+
+        assert by_id["site-2"]["type"] == "site"
+        assert by_id["site-2"]["status"] == "queued"
+        assert by_id["site-2"]["custom_instructions"] == "Build another app"
+
+        assert by_id["xlsx-1"]["type"] == "data_table_xlsx"
+
+    def test_poll_studio_status_classifies_web_craft_site_before_filename_populated(self):
+        client = StudioMixin(cookies={"test": "cookie"}, csrf_token="test")
+        raw_pending = [None] * 25
+        raw_pending[0] = "site-pending"
+        raw_pending[1] = "Kids &amp; Science Lab"
+        raw_pending[2] = 10
+        raw_pending[4] = 2
+        raw_pending[24] = [None, None, None, None, None, [1, "Build kids lab", "en", True]]
+
+        client._call_rpc = MagicMock(return_value=[[raw_pending]])
+
+        artifacts = client.poll_studio_status("nb-1")
+        assert len(artifacts) == 1
+        assert artifacts[0]["type"] == "site"
+        assert artifacts[0]["title"] == "Kids & Science Lab"
+        assert artifacts[0]["status"] == "queued"
+        assert artifacts[0]["custom_instructions"] == "Build kids lab"

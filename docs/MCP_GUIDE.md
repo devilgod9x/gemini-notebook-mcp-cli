@@ -1,6 +1,6 @@
 # MCP Guide
 
-Complete reference for the Gemini Notebook (formerly Google NotebookLM) MCP server — **53 tools** for AI assistants.
+Complete reference for the Gemini Notebook (formerly Google NotebookLM) MCP server — **55 tools** for AI assistants.
 
 ## Installation
 
@@ -23,7 +23,7 @@ gemini mcp add --scope user gemini-notebook-mcp notebooklm-mcp
 > confused when two servers expose overlapping tool names
 > (`notebook_create`, `source_add`, `notebook_query`, …).
 >
-> See the [Migrating from another Gemini Notebook MCP](GETTING_STARTED.md#migrating-from-another-notebooklm-mcp)
+> See the [Migrating from another Gemini Notebook MCP](GETTING_STARTED.md#migrating-from-another-gemini-notebook-mcp)
 > section in the Getting Started guide for the full step-by-step.
 
 ## Authentication
@@ -51,7 +51,7 @@ A new profile asks whether to store the login **protected** (OS keystore, recomm
 |------|-------------|
 | `notebook_list` | List all notebooks |
 | `notebook_create` | Create new notebook |
-| `notebook_get` | Get notebook details with sources |
+| `notebook_get` | Get notebook details with sources, including original source URLs when available (otherwise null) |
 | `notebook_describe` | Get AI summary and suggested topics |
 | `notebook_rename` | Rename a notebook |
 | `notebook_delete` | Delete notebook (requires `confirm=True`) |
@@ -67,6 +67,11 @@ A new profile asks whether to store the login **protected** (OS keystore, recomm
 | `source_describe` | Get AI summary with keywords |
 | `source_get_content` | Get raw text content |
 | `source_rename` | Rename a source in a notebook |
+
+**Source URLs:** CLI `nlm source list --json` and `nlm source get --json` return
+URLs for web and YouTube sources. The current MCP `source_list_drive` and
+`source_get_content` responses do not expose a `url` field. Use the CLI when
+the original source URL is required; do not infer it from transcript text.
 
 **`source_list_drive` parameters:**
 ```python
@@ -96,7 +101,7 @@ source_add(
 
 | Tool | Description |
 |------|-------------|
-| `notebook_query` | Ask AI about sources in notebook |
+| `notebook_query` | Ask AI about sources in notebook; citation references may include an opaque provider passage ID in `chunk_id` (not guaranteed unique or stable) |
 | `notebook_query_start` | Start a query asynchronously for source-heavy notebooks or long-running questions |
 | `notebook_query_status` | Poll an async query started with `notebook_query_start` |
 | `chat_configure` | Set chat goal and response length |
@@ -108,7 +113,7 @@ to the notebook). For longer operations, use `notebook_query_start` and poll
 returns a structured error with a retry hint rather than an uninformative
 transport failure.
 
-### Chat Sessions (4 tools)
+### Chat Sessions (5 tools)
 
 | Tool | Description |
 |------|-------------|
@@ -116,15 +121,16 @@ transport failure.
 | `chat_get` | Get full transcript of a chat session (defaults to latest) |
 | `chat_export` | Export a chat transcript to Markdown or JSON |
 | `chat_save_to_note` | Save a chat (or one turn) as a Note in the notebook |
+| `chat_delete` | Permanently delete all chat history for a notebook (requires `confirm=True`) |
 
-### Studio Content (8 tools)
+### Studio Content (5 tools)
 
 | Tool | Description |
 |------|-------------|
 | `studio_create` | **Unified** - Create any artifact type |
 | `studio_status` | Check generation progress |
 | `studio_delete` | Delete artifact (requires `confirm=True`) |
-| `studio_revise` | Revise slides in existing deck (requires `confirm=True`) |
+| `studio_revise` | Revise slides in a deck, or change/add/delete/reorder comic pages; creates a new artifact (requires `confirm=True`) |
 | `report` | **Unified** - Interactive report elements: `action=get` (markdown + elements), `elements` (list; optional `wait_for`, `include_content`), `generate` (validate a plan; runs with `confirm=True`) |
 
 **`studio_create` artifact types:**
@@ -137,6 +143,30 @@ transport failure.
 - `slide_deck` - Presentation slides
 - `infographic` - Visual infographic
 - `data_table` - Structured data table
+- `comic` - Comic (PDF or per-page PNG images). Options: `comic_style` (default, watercolor, kawaii, fantasy), `comic_length` (one_page, medium, long), `orientation` (landscape, portrait), `language`, `focus_prompt`. Generation takes about 2-15 minutes, and comics are rolled out per Google account.
+- `site` - Interactive site / web app (self-contained HTML). Options: `focus_prompt` (required — detailed creative UX/design brief), `language` (BCP-47), `source_ids`. Generation takes about 2–5 minutes. Sites cannot be edited in place; revisions rebuild from scratch with a full cumulative brief.
+
+```python
+studio_create(notebook_id, artifact_type="site",
+              focus_prompt="Build an interactive study board with ...", confirm=True)
+download_artifact(notebook_id, "site", "app.html", wait=True, wait_timeout=600)
+```
+
+```python
+# Preview first (confirm=False), then create after the user approves
+studio_create(notebook_id, artifact_type="comic", comic_style="watercolor",
+              comic_length="medium", orientation="portrait")
+studio_create(notebook_id, artifact_type="comic", comic_style="watercolor",
+              comic_length="medium", orientation="portrait", confirm=True)
+# Poll studio_status until the comic is "completed" (comic_url and comic_page_count
+# appear in the status output), then download as PDF or per-page PNGs:
+download_artifact(notebook_id, "comic", "my-comic.pdf", wait=True, wait_timeout=1200)
+download_artifact(notebook_id, "comic", "comic_pages", comic_format="png")
+download_artifact(notebook_id, "comic", "page2.png", comic_format="png", pages=[2])
+```
+
+Comics take 2-15 minutes, so use `wait=True` with `wait_timeout>=1200` right
+after creating one. The default 180 s budget is too short.
 
 **Interactive reports (type 11):** create with
 `studio_create(artifact_type="report", report_format="Interactive", report_template="learning_overview", custom_prompt="...", confirm=True)`.
@@ -185,7 +215,7 @@ Omit `steering_prompt` to use the element card's description (same as a plain
 | `download_all_artifacts` | Download every completed artifact of a notebook — or every notebook with `all_notebooks=True` — into per-notebook folders |
 
 **`download_artifact` types:**
-`audio`, `video`, `report`, `mind_map`, `slide_deck`, `infographic`, `data_table`, `data_table_xlsx`, `quiz`, `flashcards`
+`audio`, `video`, `report`, `mind_map`, `slide_deck` (PDF/PPTX/PNG), `infographic`, `comic` (PDF/PNG), `site` (HTML), `data_table`, `data_table_xlsx`, `file`, `quiz`, `flashcards`
 
 ### Exports (1 tool)
 
@@ -198,7 +228,7 @@ Omit `steering_prompt` to use the element card's description (same as a plain
 | Tool | Description |
 |------|-------------|
 | `research_start` | Start web/Drive research |
-| `research_status` | Poll research progress |
+| `research_status` | Poll progress; `import_state` is `not_requested`, `not_attempted`, `confirmed`, `unconfirmed`, or `guard_unavailable`. Unconfirmed results carry the stable `import_error=import_unconfirmed` and a reconciliation hint; do **not** retry an uncertain import blindly. Automatic imports require the original research task ID and use a durable exclusive local claim keyed by profile, notebook and that original task: repeated `auto_import=True` polls cannot resubmit the same task from clients sharing that storage. A crash, uncertain provider result or unavailable claim storage fails closed and requires manual reconciliation. This does **not** deduplicate other installations, external clients or explicit `research_import` calls. Provider task-ID mismatches are blocked, not guessed; POSIX parent directories are synced, but Windows power-loss durability still needs native verification. |
 | `research_import` | Import discovered sources (`timeout` and `cited_only` supported) |
 
 ### Notes (1 unified tool)
@@ -231,6 +261,31 @@ label(notebook_id="abc", action="move_source", label_id="...", source_id="...")
 label(notebook_id="abc", action="delete", label_id="...", confirm=True)
 ```
 
+### Collections (5 tools)
+
+Native collections group whole notebooks on the NotebookLM home page (distinct
+from source labels inside a notebook).
+
+| Tool | Description |
+|------|-------------|
+| `collection_list` | List all collections with their notebook IDs and emoji |
+| `collection_create` | Create a collection, optionally with an initial notebook list |
+| `collection_edit` | Rename a collection and/or replace its notebook list |
+| `collection_set_emoji` | Set or clear the collection emoji (pass `""` to clear) |
+| `collection_delete` | Delete a collection (requires `confirm=True`); notebooks are not deleted |
+
+**Examples:**
+```python
+collection_create(name="Client work", notebook_ids=["abc123"])
+collection_edit(collection_id="...", name="Current clients")
+collection_edit(collection_id="...", notebook_ids=["abc123", "def456"])  # complete list
+collection_set_emoji(collection_id="...", emoji="📁")
+collection_delete(collection_id="...", confirm=True)
+```
+
+`collection_edit` accepts the complete notebook list and sends only what
+changed. An unknown `collection_id` raises before anything is written.
+
 ### Sharing (4 tools)
 
 | Tool | Description |
@@ -244,7 +299,7 @@ label(notebook_id="abc", action="delete", label_id="...", confirm=True)
 
 | Tool | Description |
 |------|-------------|
-| `refresh_auth` | Reload auth tokens (supports both File mode and Protected mode transparently) |
+| `refresh_auth` | Validate/reload tokens or recover a saved session; optional `profile` targets a named account without switching the active account (File and Protected storage) |
 | `save_auth_tokens` | Save cookies (fallback method) |
 
 ### Profiles & Aliases (2 tools)
@@ -338,8 +393,10 @@ tag(action="select", query="ai research")  # Find notebooks by tag match
 ### Research → Podcast
 
 ```
-1. research_start(query="AI trends 2026", mode="deep")
-2. research_status(notebook_id, auto_import=True)  # waits up to 15 min, imports automatically
+1. research_start(query="AI trends 2026", mode="deep")  # retain original task_id
+2. research_status(notebook_id, task_id=original_task_id, auto_import=True)
+# Automatic import fails closed if provider task_id changed or cannot be bound.
+# Verify the task association before any separate manual import.
 # Or review sources first, then import manually:
 2a. research_status(notebook_id)  # waits up to 15 min, returns next_action hint
 2b. research_import(notebook_id, task_id, cited_only=True, timeout=600)  # optional cited subset
@@ -416,7 +473,7 @@ pipeline(action="run", notebook_id="abc", pipeline_name="ingest-and-podcast", in
 HTTP and SSE have no authentication by default, so any local process that can reach the port
 can use your saved Google session. Set `NOTEBOOKLM_MCP_AUTH_TOKEN` (16+ characters, as an
 environment variable rather than a flag) to require `Authorization: Bearer <token>` on every
-request; others get `401`. This is not encryption. See [Remote MCP Deployment](REMOTE_MCP.md).
+request except the `/health` and `/healthz` liveness probes; others get `401`. This is not encryption. See [Remote MCP Deployment](REMOTE_MCP.md).
 
 ### MCP Server Options
 
@@ -435,6 +492,7 @@ request; others get `401`. This is not encryption. See [Remote MCP Deployment](R
 | `NOTEBOOKLM_MCP_DEBUG` | Enable debug logging |
 | `NOTEBOOKLM_HL` | Interface language and default artifact locale, including regional BCP-47 values such as `es-419` (default: en) |
 | `NOTEBOOKLM_QUERY_TIMEOUT` | Query timeout (seconds) |
+| `NOTEBOOKLM_ASYNC_QUERY_MAX_INFLIGHT` | Maximum concurrent `notebook_query_start` workers (default: 8; minimum: 1) |
 | `NOTEBOOKLM_BASE_URL` | Override base URL for Enterprise/Workspace (default: `https://notebooklm.google.com`) |
 | `NOTEBOOKLM_PROJECT_ID` | Required GCP project ID or number for Gemini Notebook Enterprise |
 | `NOTEBOOKLM_LOCATION` | Enterprise location/multi-region (`global`, `us`, or `eu`; default: `global`) |
@@ -448,7 +506,7 @@ request; others get `401`. This is not encryption. See [Remote MCP Deployment](R
 
 ## Context Window Tips
 
-This MCP has **53 tools** which consume context. Best practices:
+This MCP has **55 tools** which consume context. Best practices:
 
 - **Disable when not using**: In Claude Code, use `@gemini-notebook-mcp` to toggle
 - **Hide tools you don't need**: See [Selective tool exposure](#selective-tool-exposure) below to expose only a subset
@@ -543,3 +601,5 @@ gemini mcp add --scope user gemini-notebook-mcp notebooklm-mcp
 ```
 
 </details>
+
+Experimental passage retrieval: see [Native source search](native-source-search-experimental.md). The source_search tool is disabled by default.

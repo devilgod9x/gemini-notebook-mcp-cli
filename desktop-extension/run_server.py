@@ -67,30 +67,36 @@ def _find_uvx() -> str | None:
     return None
 
 
+# This fork is not on PyPI: "notebooklm-mcp-cli==<version>" would run upstream's
+# package (or fail for a fork-only version), so pin the fork's own git tag.
+# Keep in sync with notebooklm_tools.utils.versioning (this script can't import it).
+FORK_REPO_URL = "https://github.com/devilgod9x/gemini-notebook-mcp-cli"
+
+
 def _pinned_package_spec() -> str:
-    """Pin uvx to the package version shipped alongside this launcher.
+    """Pin uvx to the fork release shipped alongside this launcher.
 
     manifest.json sits next to this script inside the packaged .mcpb extension,
     and its version is bumped together with this file on every release (see
-    CLAUDE.md's version-alignment checklist). Reading it here means an
-    extension bundle always runs the exact code it was tested with, instead of
-    uvx silently pulling whatever is newest on PyPI at launch time. Falls back
-    to the unpinned package name if manifest.json can't be read (e.g. running
-    this script outside the packaged extension).
+    CLAUDE.md's version-alignment checklist). The version maps to the fork's git
+    tag ("0.19.0+devilgod9x.1" -> "v0.19.0-devilgod9x.1"), so an extension bundle
+    always runs the exact code it was tested with. Falls back to the fork's main
+    branch if manifest.json can't be read (e.g. running this script outside the
+    packaged extension).
     """
     manifest_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "manifest.json")
     try:
         with open(manifest_path, encoding="utf-8") as f:
             version = json.load(f)["version"]
-        return f"notebooklm-mcp-cli=={version}"
+        return f"git+{FORK_REPO_URL}@v{version.replace('+', '-')}"
     except Exception as exc:
         print(
             f"Warning: could not read version from {manifest_path} ({exc}).\n"
-            "Falling back to an unpinned 'uvx --from notebooklm-mcp-cli' — this may "
-            "run a different version than the one shipped with this extension.",
+            "Falling back to the fork's main branch — this may run a different "
+            "version than the one shipped with this extension.",
             file=sys.stderr,
         )
-        return "notebooklm-mcp-cli"
+        return f"git+{FORK_REPO_URL}@main"
 
 
 def main() -> None:

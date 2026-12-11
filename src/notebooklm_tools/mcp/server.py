@@ -48,14 +48,14 @@ mcp = FastMCP(
 **Auth:** If you get authentication errors, run `nlm login` via your Bash/terminal tool. This is the automated authentication method that handles everything. Only use save_auth_tokens as a fallback if the CLI fails.
 **Account Switching:** Call the `profile` tool (action=list, then action=switch with name=<profile>). The switch lasts until this MCP server restarts and may apply to other open chats if the app shares one server; add make_default=true only when the user asks to change their default account. `nlm login switch <profile>` in a terminal changes the saved default.
 **Confirmation:** Tools with confirm param require user approval before setting confirm=True.
-**Studio:** After creating audio/video/infographic/slides, poll studio_status for completion.
+**Studio:** After creating audio/video/infographic/slides/comic/site, poll studio_status for completion. Comics take 2-15 minutes; interactive sites take 2-5 minutes.
 **User notices:** If a tool result contains `user_notice`, relay it to the user once in one short line.
 **Active account:** If a tool result contains `active_profile_note`, tell the user which account is in use once per conversation.
 
 Consolidated tools:
 - source_add(source_type=url|text|drive|file, url=..., document_id=..., text=..., file_path=...): Add any source type
-- studio_create(artifact_type=audio|video|...): Create any artifact type
-- studio_revise: Revise individual slides in an existing slide deck
+- studio_create(artifact_type=audio|video|...|comic|site): Create any artifact type
+- studio_revise: Revise slides in a deck, or change/add/delete/reorder comic pages (creates a new artifact)
 - Interactive reports: studio_create(artifact_type="report", report_format="Interactive") to create;
   report(action=get|elements|generate) to read it and generate its embedded audio / video /
   slide deck / infographic / flashcards / quiz / mind map elements (generate validates a plan
@@ -77,6 +77,7 @@ mcp_logger = logging.getLogger("notebooklm_tools.mcp")
 
 # Health check endpoint
 @mcp.custom_route("/health", methods=["GET"])
+@mcp.custom_route("/healthz", methods=["GET"])
 async def health_check(request: Request) -> JSONResponse:
     """Health check endpoint for load balancers and monitoring."""
     return JSONResponse(
@@ -102,6 +103,7 @@ def _register_tools() -> None:
         downloads,
         exports,
         labels,
+        native_source_search,
         notebooks,
         notes,
         pipeline,
@@ -116,7 +118,7 @@ def _register_tools() -> None:
     )
     from .tools._utils import register_all_tools
 
-    # Register collected tools with mcp
+    # Register collected tools, including privacy-sensitive unlogged tools.
     register_all_tools(mcp)
 
     # Optionally hide tool groups/tools via environment variables (opt-in).
@@ -271,24 +273,6 @@ Examples:
         mcp.run(show_banner=False)
     elif args.transport in ("http", "sse"):
         _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-        if args.host not in _LOOPBACK_HOSTS:
-            if not _env_bool("NOTEBOOKLM_ALLOW_EXTERNAL_BIND"):
-                print(
-                    f"SECURITY ERROR: Refusing to bind to non-loopback address '{args.host}'.\n"
-                    "There is no built-in authentication — binding externally exposes\n"
-                    "your Google cookies to anyone on the network.\n\n"
-                    "To override, set: NOTEBOOKLM_ALLOW_EXTERNAL_BIND=1",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
-            import warnings
-
-            warnings.warn(
-                f"SECURITY WARNING: {args.transport.upper()} transport is bound to a "
-                f"non-loopback address ('{args.host}'). There is no built-in "
-                "authentication. Do not expose this port to untrusted networks.",
-                stacklevel=2,
-            )
         from notebooklm_tools.mcp.http_auth import AUTH_TOKEN_ENV, build_http_middleware
 
         try:
@@ -296,6 +280,25 @@ Examples:
         except ValueError as exc:
             print(f"SECURITY ERROR: {exc}", file=sys.stderr)
             sys.exit(1)
+        if args.host not in _LOOPBACK_HOSTS:
+            if not _env_bool("NOTEBOOKLM_ALLOW_EXTERNAL_BIND"):
+                print(
+                    f"SECURITY ERROR: Refusing to bind to non-loopback address '{args.host}'.\n"
+                    "Binding externally exposes your saved Google session to anyone on\n"
+                    f"the network. If you really need it, set {AUTH_TOKEN_ENV} (bearer-token\n"
+                    "auth) and override with: NOTEBOOKLM_ALLOW_EXTERNAL_BIND=1",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if not auth_middleware:
+                import warnings
+
+                warnings.warn(
+                    f"SECURITY WARNING: {args.transport.upper()} transport is bound to a "
+                    f"non-loopback address ('{args.host}') with no authentication. Set "
+                    f"{AUTH_TOKEN_ENV} or do not expose this port to untrusted networks.",
+                    stacklevel=2,
+                )
         if auth_middleware:
             print(
                 f"Bearer-token authentication enabled ({AUTH_TOKEN_ENV}). Clients must send "

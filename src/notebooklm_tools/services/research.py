@@ -8,12 +8,20 @@ from ..core.client import NotebookLMClient
 from ..core.constants import RESULT_TYPE_DEEP_REPORT
 from ..core.errors import RPCDriftError, RPCError
 from ._compat import TypedDict
+from ._research_import_guard import import_once
 from .errors import ServiceError, ValidationError
 
 VALID_SOURCES = ("web", "drive")
 VALID_MODES = ("fast", "deep")
 
-_CITATION_MARKER_RE = re.compile(r"\[([0-9][0-9\s,;\-\u2013\u2014]*)\]")
+# A research task that was just started can be briefly invisible to the poll RPC
+# (issue #346). While blocking on a known task_id, an empty poll is retried for up
+# to this many seconds before we conclude the task really does not exist.
+NO_RESEARCH_GRACE_SECONDS = 90
+# Delay between those retries (capped by poll_interval so callers can ask for faster).
+NO_RESEARCH_RETRY_INTERVAL = 5
+
+_CITATION_MARKER_RE = re.compile(r"\[(?:cite:\s*)?([0-9][0-9\s,;\-\u2013\u2014]*)\]", re.IGNORECASE)
 _BIBLIOGRAPHY_LINE_RE = re.compile(r"^\s*(\d+)\.\s+(.+)$", re.MULTILINE)
 _URL_RE = re.compile(r"https?://[^\s<>\])]+")
 _TRAILING_URL_CHARS = ".,;:!?)]}"
@@ -30,7 +38,16 @@ class ResearchStartResult(TypedDict):
     message: str
 
 
-class ResearchStatusResult(TypedDict):
+class _ResearchStatusOptional(TypedDict, total=False):
+    """Additional status fields available when automatic import is requested."""
+
+    imported: bool | None
+    import_state: str
+    import_error: str
+    next_action: str | None
+
+
+class ResearchStatusResult(_ResearchStatusOptional):
     """Result of polling research status."""
 
     status: str
@@ -151,12 +168,14 @@ def _derive_cited_source_positions(report: str, sources: list[object]) -> set[in
     strong_positions: set[int] = set()
     bibliography = _parse_bibliography_urls(report)
 
-    for citation_number in _parse_citation_numbers(report):
+    citation_numbers = _parse_citation_numbers(report)
+    for citation_number in citation_numbers:
         url = bibliography.get(citation_number)
         if url:
             strong_positions.update(url_to_positions.get(url, []))
 
-    for url in _extract_urls(report):
+    bare_url_text = _BIBLIOGRAPHY_LINE_RE.sub("", report) if citation_numbers else report
+    for url in _extract_urls(bare_url_text):
         strong_positions.update(url_to_positions.get(url, []))
 
     cited_positions = set(strong_positions)
@@ -263,14 +282,16 @@ def start_research(
         raise ServiceError(f"Failed to start research: {e}") from e
 
     if result:
-        return {
-            "task_id": result.get("task_id", ""),
-            "notebook_id": result.get("notebook_id", notebook_id),
-            "query": query,
-            "source": source,
-            "mode": mode,
-            "message": "Research started. Use research_status to check progress.",
-        }
+        task_id = result.get("task_id")
+        if isinstance(task_id, str) and task_id.strip():
+            return {
+                "task_id": task_id.strip(),
+                "notebook_id": result.get("notebook_id", notebook_id),
+                "query": query,
+                "source": source,
+                "mode": mode,
+                "message": "Research started. Use research_status to check progress.",
+            }
 
     raise ServiceError(
         "Research start returned no data",
@@ -287,6 +308,7 @@ def poll_research(
     poll_interval: int = 30,
     max_wait: int = 0,
     auto_import: bool = False,
+    no_research_grace: float = NO_RESEARCH_GRACE_SECONDS,
 ) -> ResearchStatusResult:
     """Poll research progress, optionally blocking until complete or timeout.
 
@@ -300,6 +322,13 @@ def poll_research(
         max_wait: Max seconds to wait (default: 0 = single check).
             When > 0, polls repeatedly until status is "completed" or
             the timeout is reached.
+        auto_import: Import at most once per profile/notebook/original task ID via
+            a durable claim. Requires explicit task_id to survive provider ID
+            mutations. Unknown outcomes block replay until reconciliation.
+        no_research_grace: Seconds to keep retrying when the poll comes back empty
+            for a known task_id (a task started moments ago may not be visible
+            yet). Only applies while blocking (max_wait > 0) with a task_id, and
+            never extends past max_wait. 0 disables the grace period.
 
     Returns:
         ResearchStatusResult with current status. Note that the returned `sources`
@@ -308,7 +337,27 @@ def poll_research(
     Raises:
         ServiceError: If the poll fails
     """
-    deadline = time.monotonic() + max_wait if max_wait > 0 else 0
+    if poll_interval < 1:
+        raise ValidationError(
+            f"poll_interval must be >= 1, got {poll_interval}",
+            user_message=f"Poll interval must be at least 1 second (got {poll_interval}).",
+        )
+    if max_wait < 0:
+        raise ValidationError(
+            f"max_wait must be >= 0, got {max_wait}",
+            user_message=f"Max wait must be 0 or greater (got {max_wait}).",
+        )
+    if task_id is not None:
+        task_id = task_id.strip()
+        if not task_id:
+            raise ValidationError(
+                "task_id cannot be empty",
+                user_message="Task ID cannot be blank.",
+            )
+
+    blocking = max_wait > 0
+    started = time.monotonic() if blocking else 0
+    deadline = started + max_wait if blocking else 0
 
     while True:
         try:
@@ -319,6 +368,21 @@ def poll_research(
             )
         except Exception as e:
             raise ServiceError(f"Failed to poll research: {e}") from e
+
+        # Right after `research start`, the task may not be visible to the poll RPC
+        # yet. Retry for a short, bounded grace period instead of giving up (#346).
+        if (
+            blocking
+            and task_id
+            and no_research_grace > 0
+            and (not result or result.get("status") == "no_research")
+        ):
+            now = time.monotonic()
+            budget = min(deadline - now, started + no_research_grace - now)
+            if budget > 0:
+                retry_interval = min(NO_RESEARCH_RETRY_INTERVAL, max(poll_interval, 1))
+                time.sleep(min(retry_interval, budget))
+                continue
 
         if not result:
             return {
@@ -356,15 +420,37 @@ def poll_research(
 
     completed_task_id = result.get("task_id") if status == "completed" else None
 
-    imported = False
-    if auto_import and status == "completed" and completed_task_id:
-        try:
-            import_research(client, notebook_id, completed_task_id)
-            imported = True
-        except Exception:
-            pass
+    imported: bool | None = False
+    import_state = "not_requested" if not auto_import else "not_attempted"
+    import_error = None
+    if auto_import and status == "completed":
+        # Only the caller's original task ID is stable across deep-research
+        # provider task-ID changes. Never auto-import without that binding.
+        if not isinstance(task_id, str) or not task_id.strip():
+            imported = None
+            import_state = "guard_unavailable"
+            import_error = "import_task_identity_required"
+        elif not isinstance(completed_task_id, str) or completed_task_id != task_id:
+            # Core polling can fall back to a different task when the provider
+            # mutates IDs. That fallback is acceptable for display, never for
+            # a non-idempotent import of an unproven task.
+            imported = None
+            import_state = "guard_unavailable"
+            import_error = "import_task_mismatch"
+        elif not result.get("sources"):
+            # Nothing to import — avoid writing an unconfirmed claim file when no
+            # import RPC is ever attempted.
+            imported = False
+            import_state = "not_attempted"
+        else:
+            imported, import_state, import_error = import_once(
+                client,
+                notebook_id,
+                task_id,
+                lambda: import_research(client, notebook_id, task_id),
+            )
 
-    return {
+    response = {
         "status": status,
         "notebook_id": notebook_id,
         "task_id": result.get("task_id"),
@@ -372,6 +458,7 @@ def poll_research(
         "sources": sources,
         "report": report,
         "imported": imported if auto_import else None,
+        "import_state": import_state,
         "message": "Use research_import to add sources to notebook."
         if (status == "completed" and not auto_import)
         else None,
@@ -382,6 +469,29 @@ def poll_research(
             else None
         ),
     }
+    if import_error is not None:
+        response["import_error"] = import_error
+        if import_error == "import_task_identity_required":
+            response["message"] = "Automatic import skipped: original task ID is required."
+            response["next_action"] = (
+                "Pass the original research_start task_id to research_status "
+                "with auto_import=True; check existing notebook sources first."
+            )
+        elif import_error == "import_task_mismatch":
+            response["message"] = "Automatic import blocked: provider task identity changed."
+            response["next_action"] = (
+                "Confirm the original-to-provider research task association before "
+                "using the explicitly requested manual import; do not auto-retry."
+            )
+        else:
+            response["message"] = (
+                "Research completed, but automatic source import was not confirmed."
+            )
+            response["next_action"] = (
+                "Check the notebook source list and reconcile existing source IDs "
+                "before manually attempting another import."
+            )
+    return response
 
 
 def import_research(
@@ -436,13 +546,17 @@ def import_research(
             all_sources,
         )
         cited_sources = [
-            source for position, source in enumerate(all_sources) if position in cited_positions
+            source
+            for position, source in enumerate(all_sources)
+            if position in cited_positions and _is_importable_source(source)
         ]
-        sources_to_import = (
-            cited_sources
-            if cited_sources and any(_is_importable_source(source) for source in cited_sources)
-            else all_sources
-        )
+        if not cited_sources:
+            raise ValidationError(
+                "No importable cited sources found for cited_only import.",
+                user_message="No importable cited sources were found for this research task.",
+                hint="Omit --cited-only / cited_only to import all discovered sources, or pass specific --indices / source_indices.",
+            )
+        sources_to_import = cited_sources
     elif source_indices is not None:
         sources_to_import = [
             all_sources[idx] for idx in source_indices if 0 <= idx < len(all_sources)

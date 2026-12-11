@@ -70,7 +70,9 @@ notebooklm-mcp --transport http
 # clients must send:  Authorization: Bearer <that token>
 ```
 
-Requests without the right token get `401`. This stops other local processes from using your
+Requests without the right token get `401`. The `/health` and `/healthz` liveness probes
+(`GET`/`HEAD` only) stay open so load balancers and monitors keep working; they return only
+status, service name and version. This stops other local processes from using your
 saved Google session through the port. It is **not** encryption: use TLS in front of it for
 anything that leaves your machine. Clients that cannot send a custom `Authorization` header
 cannot use this option.
@@ -302,6 +304,9 @@ The health endpoint is:
 ```text
 http://127.0.0.1:8000/health
 ```
+
+Monitors and proxies that probe the conventional `/healthz` path get the same
+response at `http://127.0.0.1:8000/healthz`.
 
 This confirms transport compatibility. It does not create a Claude web/mobile
 connector because Anthropic's cloud cannot reach your loopback address.

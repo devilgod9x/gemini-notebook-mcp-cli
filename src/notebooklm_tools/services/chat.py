@@ -1,6 +1,7 @@
 """Chat service — shared business logic for notebook querying and chat configuration."""
 
 import logging
+import os
 import threading
 import time
 import uuid
@@ -68,7 +69,10 @@ _QUERY_REJECTION_METADATA: dict[int, dict[str, str | bool]] = {
 }
 
 
-def _query_rejected_service_error(error: QueryRejectedError) -> ServiceError:
+_CHAT_PROMPT_WARNING_CHARS = 3500
+
+
+def _query_rejected_service_error(error: QueryRejectedError, *, query_len: int = 0) -> ServiceError:
     """Map a provider query rejection to actionable, structured metadata."""
     metadata = _QUERY_REJECTION_METADATA.get(
         error.error_code,
@@ -93,10 +97,21 @@ def _query_rejected_service_error(error: QueryRejectedError) -> ServiceError:
         8: "Wait before retrying the query.",
         16: "Run 'nlm login' for the active profile.",
     }
+    user_message = messages.get(error.error_code, str(error))
+    hint = hints.get(error.error_code)
+    if error.error_code == 3 and query_len > _CHAT_PROMPT_WARNING_CHARS:
+        user_message = (
+            f"The query request was rejected (INVALID_ARGUMENT). Your prompt ({query_len:,} chars) "
+            "likely exceeded Gemini Notebook's chat prompt limit (~1,000 tokens / ~3,500–3,800 chars)."
+        )
+        hint = (
+            "Shorten the prompt below ~3,500 characters, split it into smaller questions, "
+            "or add large context as a text source via source_add(source_type='text')."
+        )
     return ServiceError(
         f"Query failed: {error}",
-        user_message=messages.get(error.error_code, str(error)),
-        hint=hints.get(error.error_code),
+        user_message=user_message,
+        hint=hint,
         debug_code=f"query_{category}",
         category=category,
         provider_code=error.error_code,
@@ -195,12 +210,27 @@ class PendingQueryState(TypedDict):
     error: str | None
     error_details: dict[str, str | int | bool] | None
     created_at: float
+    expires_at: float
+    finished_at: float | None
 
 
 # --- Async query state management ---
 _QUERY_TTL_SECONDS = 600  # 10 minutes
+_DEFAULT_MAX_INFLIGHT_QUERIES = 8
 _pending_queries: dict[str, PendingQueryState] = {}
 _pending_lock = threading.Lock()
+
+
+def _max_inflight_queries() -> int:
+    """Return the configured async-query admission limit."""
+    raw = os.environ.get("NOTEBOOKLM_ASYNC_QUERY_MAX_INFLIGHT", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_INFLIGHT_QUERIES
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_MAX_INFLIGHT_QUERIES
+    return max(1, value)
 
 
 class ConfigureResult(TypedDict):
@@ -266,7 +296,7 @@ def query(
             **query_options,
         )
     except QueryRejectedError as e:
-        raise _query_rejected_service_error(e) from e
+        raise _query_rejected_service_error(e, query_len=len(query_text)) from e
     except ValidationError:
         raise
     except httpx.TimeoutException as e:
@@ -370,6 +400,7 @@ class DeleteChatHistoryResult(TypedDict):
     """Result of deleting chat history."""
 
     notebook_id: str
+    conversation_id: str
     message: str
 
 
@@ -400,12 +431,19 @@ def delete_chat_history(
         )
 
     try:
-        client.delete_chat_history(notebook_id, conv_id)
+        deleted = client.delete_chat_history(notebook_id, conv_id)
     except Exception as e:
         raise ServiceError(f"Failed to delete chat history: {e}") from e
 
+    if not deleted:
+        raise ServiceError(
+            "Chat history deletion was not acknowledged by the server.",
+            user_message="NotebookLM did not confirm that the chat history was deleted.",
+        )
+
     return {
         "notebook_id": notebook_id,
+        "conversation_id": conv_id,
         "message": "Chat history deleted.",
     }
 
@@ -432,13 +470,18 @@ class QueryStatusResult(TypedDict):
 
 
 def _cleanup_expired_queries() -> None:
-    """Remove entries older than _QUERY_TTL_SECONDS. Must be called with _pending_lock held."""
+    """Evict stale running queries and finished results after their retention window."""
     now = time.monotonic()
-    expired = [
-        qid
-        for qid, entry in _pending_queries.items()
-        if now - entry["created_at"] > _QUERY_TTL_SECONDS
-    ]
+    expired = []
+    for qid, entry in _pending_queries.items():
+        if entry["status"] == "in_progress":
+            expires_at = entry.get("expires_at", entry["created_at"] + _QUERY_TTL_SECONDS)
+            if now > expires_at:
+                expired.append(qid)
+            continue
+        finished_at = entry.get("finished_at") or entry["created_at"]
+        if now - finished_at > _QUERY_TTL_SECONDS:
+            expired.append(qid)
     for qid in expired:
         logger.debug("Evicting expired async query %s", qid)
         del _pending_queries[qid]
@@ -469,10 +512,12 @@ def _run_query_in_background(
             if query_id in _pending_queries:
                 _pending_queries[query_id]["status"] = "completed"
                 _pending_queries[query_id]["result"] = result
+                _pending_queries[query_id]["finished_at"] = time.monotonic()
     except Exception as e:
         with _pending_lock:
             if query_id in _pending_queries:
                 _pending_queries[query_id]["status"] = "error"
+                _pending_queries[query_id]["finished_at"] = time.monotonic()
                 if isinstance(e, ServiceError):
                     _pending_queries[query_id]["error"] = e.user_message
                     _pending_queries[query_id]["error_details"] = e.details() or None
@@ -516,6 +561,36 @@ def query_start(
             user_message="Please provide a question to ask.",
         )
 
+    query_id = uuid.uuid4().hex[:12]
+    created_at = time.monotonic()
+    effective_timeout = DEFAULT_QUERY_TIMEOUT if timeout is None else max(0.0, timeout)
+    expires_at = created_at + max(_QUERY_TTL_SECONDS, effective_timeout)
+
+    with _pending_lock:
+        _cleanup_expired_queries()
+        inflight = sum(1 for entry in _pending_queries.values() if entry["status"] == "in_progress")
+        limit = _max_inflight_queries()
+        if inflight >= limit:
+            raise ServiceError(
+                f"Async query limit reached ({inflight}/{limit})",
+                user_message=(
+                    f"Too many async notebook queries are already running ({inflight}/{limit})."
+                ),
+                hint="Poll existing query IDs and retry after one finishes.",
+                category="resource_exhausted",
+                retryable=True,
+                suggested_action="poll_existing_queries",
+            )
+        _pending_queries[query_id] = {
+            "status": "in_progress",
+            "result": None,
+            "error": None,
+            "error_details": None,
+            "created_at": created_at,
+            "expires_at": expires_at,
+            "finished_at": None,
+        }
+
     budget = _QueryBudget(timeout)
     try:
         resolved_source_ids = _resolve_query_source_ids(
@@ -526,19 +601,13 @@ def query_start(
         )
         worker_timeout = budget.remaining()
     except httpx.TimeoutException as e:
+        with _pending_lock:
+            _pending_queries.pop(query_id, None)
         raise _query_timeout_service_error(e) from e
-
-    query_id = uuid.uuid4().hex[:12]
-
-    with _pending_lock:
-        _cleanup_expired_queries()
-        _pending_queries[query_id] = {
-            "status": "in_progress",
-            "result": None,
-            "error": None,
-            "error_details": None,
-            "created_at": time.monotonic(),
-        }
+    except Exception:
+        with _pending_lock:
+            _pending_queries.pop(query_id, None)
+        raise
 
     thread = threading.Thread(
         target=_run_query_in_background,
@@ -554,7 +623,12 @@ def query_start(
         ),
         daemon=True,
     )
-    thread.start()
+    try:
+        thread.start()
+    except Exception:
+        with _pending_lock:
+            _pending_queries.pop(query_id, None)
+        raise
 
     return {
         "query_id": query_id,

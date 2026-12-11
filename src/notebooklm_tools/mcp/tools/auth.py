@@ -5,7 +5,7 @@ import time
 import urllib.parse
 from http.cookies import SimpleCookie
 
-from notebooklm_tools.core.credential_store import CredentialStoreError
+from notebooklm_tools.services.errors import AuthenticationError, CredentialStoreError
 
 from ._utils import (
     ESSENTIAL_COOKIES,
@@ -18,14 +18,23 @@ from ._utils import (
 
 
 @logged_tool()
-def refresh_auth() -> ResultDict:
-    """Reload auth tokens from disk or run headless re-authentication.
+def refresh_auth(profile: str | None = None) -> ResultDict:
+    """Reload auth for the requested profile without switching the active account.
 
     Call this after running `nlm login` to pick up new tokens,
-    or to attempt automatic re-authentication if Chrome profile has saved login.
+    or attempt headless recovery with the profile's saved browser.
+    An explicit profile does not switch the MCP server's active account.
 
     Returns status indicating if tokens were refreshed successfully.
     """
+
+    def reload_active_client() -> None:
+        from notebooklm_tools.utils.config import get_config
+
+        if profile is None or profile == get_config().auth.default_profile:
+            reset_client()
+            get_client()
+
     try:
         # If NOTEBOOKLM_COOKIES is set in the environment (e.g. claude_desktop_config.json),
         # it overrides all disk-based auth. Disk reload won't help — the env var wins on
@@ -42,18 +51,22 @@ def refresh_auth() -> ResultDict:
         # Try reloading from disk first
         from notebooklm_tools.services.auth import load_cached_tokens
 
-        cached = load_cached_tokens()
+        cached = load_cached_tokens(profile_name=profile) if profile else load_cached_tokens()
         stale_cached: tuple[str, str | None] | None = None
+        headless_failure: AuthenticationError | None = None
         if cached:
             # A disk reload is only success if the credentials still work. If
             # they are stale, keep going: the saved browser profile may still be
             # able to mint fresh credentials via the headless recovery path.
             from notebooklm_tools.services.auth import credentials_are_usable
 
-            usable, status, detail = credentials_are_usable(force=True)
+            usable, status, detail = (
+                credentials_are_usable(force=True, profile=profile)
+                if profile
+                else credentials_are_usable(force=True)
+            )
             if usable:
-                reset_client()
-                get_client()
+                reload_active_client()
                 return {
                     "status": "success",
                     "message": "Auth tokens reloaded from disk cache and validated.",
@@ -69,31 +82,48 @@ def refresh_auth() -> ResultDict:
                 from notebooklm_tools.utils.auth_browser import run_headless_auth
                 from notebooklm_tools.utils.config import get_config
 
-                profile_name = get_config().auth.default_profile
-                tokens = run_headless_auth(profile_name=profile_name)
+                profile_name = profile or get_config().auth.default_profile
+                tokens = run_headless_auth(
+                    profile_name=profile_name,
+                    raise_on_error=True,
+                )
                 if tokens:
-                    reset_client()
-                    get_client()
+                    reload_active_client()
                     return {
                         "status": "success",
                         "message": "Auth tokens refreshed via headless Chrome.",
                     }
-            except Exception:
-                pass
+            except CredentialStoreError:
+                raise
+            except AuthenticationError as exc:
+                headless_failure = exc
+            except Exception as exc:
+                headless_failure = AuthenticationError(
+                    message=f"Headless browser refresh failed ({type(exc).__name__})",
+                    hint="Run 'nlm login' in a desktop session to re-authenticate.",
+                )
 
         if stale_cached is not None:
             status, detail = stale_cached
-            reason_text = (
-                "automatic browser refresh is disabled (NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1)"
-                if headless_disabled
-                else "the saved browser profile could not refresh it automatically"
-            )
+            headless_details: dict[str, str] = {}
+            if headless_failure is not None:
+                reason_text = f"automatic browser refresh failed: {headless_failure.message}"
+                headless_details["headless_error"] = headless_failure.message
+                if headless_failure.hint:
+                    headless_details["headless_hint"] = headless_failure.hint
+            else:
+                reason_text = (
+                    "automatic browser refresh is disabled (NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1)"
+                    if headless_disabled
+                    else "the saved browser profile could not refresh it automatically"
+                )
             return error_result(
                 f"Cached auth is no longer valid and {reason_text}. "
                 "Run `nlm login` in a terminal to re-authenticate.",
                 status="expired",
                 reason=status,
                 details=detail,
+                **headless_details,
             )
 
         return {

@@ -135,3 +135,19 @@ class TestBatchStudio:
         mock_client.list_notebooks.return_value = []
         result = batch_studio(mock_client, "audio", all_notebooks=True, confirm=True)
         assert result["total"] == 0
+
+
+def test_studio_rejects_comic_before_any_api_call(mock_client):
+    with patch("notebooklm_tools.services.batch.studio_service") as mock_studio:
+        with pytest.raises(ValidationError, match="not supported in batch/pipeline"):
+            batch_studio(mock_client, "comic", all_notebooks=True)
+        mock_studio.create_artifact.assert_not_called()
+    mock_client.list_notebooks.assert_not_called()
+
+
+def test_studio_rejects_site_before_any_api_call(mock_client):
+    with patch("notebooklm_tools.services.batch.studio_service") as mock_studio:
+        with pytest.raises(ValidationError, match="not supported in batch/pipeline"):
+            batch_studio(mock_client, "site", all_notebooks=True)
+        mock_studio.create_artifact.assert_not_called()
+    mock_client.list_notebooks.assert_not_called()

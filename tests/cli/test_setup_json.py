@@ -29,7 +29,8 @@ def test_snippet_uvx_and_unwrapped():
     assert snip[setup.MCP_SERVER_NAME]["command"] == "uvx"
     assert snip[setup.MCP_SERVER_NAME]["args"] == [
         "--from",
-        f"notebooklm-mcp-cli=={__version__}",
+        "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v"
+        + __version__.replace("+", "-"),
         "notebooklm-mcp",
     ]
     assert "mcpServers" not in snip

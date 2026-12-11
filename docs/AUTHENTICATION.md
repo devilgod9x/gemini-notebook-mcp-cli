@@ -55,11 +55,11 @@ nlm login                      # Recommended
 # 4. Wait for "Successfully authenticated!"
 ```
 
-If your DevTools endpoint is slow to respond, you can increase the timeout:
-
-```bash
-nlm login --devtools-timeout 15
-```
+Chromium/CDP login waits up to 300 seconds for sign-in. A page at
+`notebook.google.com`, an HTTP 200 response, or an anonymous `NID` cookie does
+not prove authentication. Login waits for signed-in Google cookies and the
+app's CSRF token before saving credentials or reporting success. A timeout
+does not save anonymous credentials or replace an existing saved login.
 
 ### What Happens Behind the Scenes
 
@@ -67,8 +67,23 @@ nlm login --devtools-timeout 15
 2. A dedicated browser profile is created for authentication
 3. The browser launches with the appropriate automation backend
 4. You log in to Gemini Notebook via the browser
-5. Cookies are extracted and cached; CSRF/session fields are refreshed automatically when needed
-6. The browser is closed automatically
+5. Signed-in cookies and the CSRF token are extracted and cached; session fields are refreshed automatically when needed
+6. Builtin login closes the browser it launched after successful extraction. Externally managed CDP browsers remain open.
+
+### Recovering a Saved Session
+
+If authentication has expired, retry login with the same profile, then check it:
+
+```bash
+nlm login --profile work
+nlm login --check --profile work
+```
+
+In v0.15.3 and later, an anonymous session saved by an older version no longer
+passes validation and blocks browser login. Upgrade first if an older version
+reports success with only `NID` and no CSRF token. Profile deletion is not the
+first recovery step. If a check is inconclusive because of a timeout or network
+failure, check connectivity or try a read-only API call before re-authenticating.
 
 When Firefox is selected, the profile is isolated under the NLM storage directory and its cookie database is read directly. Because cookie extraction cannot prove which Google account is active, re-login against an existing saved profile requires explicit `nlm login --force` after you confirm the account.
 
@@ -142,6 +157,17 @@ This means you can stay logged into multiple Google accounts simultaneously with
 
 ---
 
+## Automatic Recovery
+
+Automatic browser recovery is limited per profile within each process:
+`NOTEBOOKLM_AUTH_RECOVERY_COOLDOWN_SECONDS` defaults to 900 seconds and
+`NOTEBOOKLM_AUTH_MAX_HEADLESS_FAILURES` defaults to 3 failed attempts.
+Set either value to 0 to disable that limit. A changed credential revision
+(or changed cookies in file mode) resets the budget; success clears its failure count. Concurrent requests share
+an active recovery and wait up to 60 seconds for its result instead of consuming
+another attempt. Explicit CLI and MCP refresh commands bypass this budget.
+These limits are not a durable policy across separate processes.
+
 ## Unattended / Scheduled Refresh
 
 A logged-in session normally self-heals: when the short-lived cookies age out,
@@ -152,6 +178,7 @@ you can also refresh proactively so a session never lapses between jobs:
 ```bash
 nlm auth refresh                 # Refresh the default profile
 nlm auth refresh --profile work  # Refresh a named profile
+nlm auth refresh --http-only     # Validate and save an HTTP-only refresh
 ```
 
 `nlm auth refresh` runs a headless browser against the saved profile — no
@@ -165,11 +192,21 @@ fails, so a scheduler can react. Example launchd/cron keep-alive (every 30 min):
 > **Note:** This needs a saved Chrome profile (from a prior `nlm login`). It
 > does not help when `NOTEBOOKLM_COOKIES` is set as an environment variable —
 > that value overrides saved credentials, so update it directly instead.
+>
+> In v0.15.4 and later, `nlm auth refresh` provides descriptive, actionable diagnostics
+> indicating whether the saved profile was missing, signed out, encountered a DevTools websocket
+> error, timed out loading NotebookLM, or had its extracted credentials rejected by the API.
+> In addition, headless authentication automatically falls back to an OS-assigned ephemeral
+> port if default DevTools ports (e.g. 9222/9223) are occupied or conflict.
 
 > **Disabling the refresh:** Some Google Workspace accounts have their session
 > revoked server-side whenever the saved browser profile is relaunched (issue
 > #330). Set `NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1` to turn off both the
-> automatic self-heal and `nlm auth refresh` on those accounts.
+> automatic browser self-heal and browser-based `nlm auth refresh` on those accounts.
+> `nlm auth refresh --http-only` remains available: it forces HTTP transport even
+> when `NOTEBOOKLM_RPC_TRANSPORT=cdp` is configured. It saves candidates only
+> after a valid authenticated API response. It cannot renew browser-dependent
+> PSIDTS cookies or revive a fully expired login.
 
 ---
 
@@ -395,7 +432,7 @@ This decrypts the credentials and writes readable JSON files (`0600` on macOS/Li
 
 Usually, no prompt appears during normal terminal operations. However, macOS prompts for permission when a different Python binary attempts to read an item created by another binary:
 
-1. **Desktop extension users**: the Claude Desktop extension uses `python3` from `PATH` only to run a small launcher (`run_server.py`), which then starts the server with `uvx --from notebooklm-mcp-cli==<version> notebooklm-mcp` (pinned to the version bundled in the extension's `manifest.json`). `uvx` runs the server in its own environment, separate from `uv tool install`, and may pick a different Python build. If that Python differs from the one that created the key (for example, you enabled Protected mode from the `uv tool` install of `nlm`), macOS shows the Keychain access prompt once when the extension first reads it. Click **Always Allow** (not "Allow").
+1. **Desktop extension users**: the Claude Desktop extension uses `python3` from `PATH` only to run a small launcher (`run_server.py`), which then starts the server with `uvx --from git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v<version> notebooklm-mcp` (pinned to the fork's git tag for the version bundled in the extension's `manifest.json`, with `+` replaced by `-`). `uvx` runs the server in its own environment, separate from `uv tool install`, and may pick a different Python build. If that Python differs from the one that created the key (for example, you enabled Protected mode from the `uv tool` install of `nlm`), macOS shows the Keychain access prompt once when the extension first reads it. Click **Always Allow** (not "Allow").
 2. **Python upgrades**: If you upgrade Python (such as when Homebrew or `uv` installs a new Python release with a different binary path or signature), macOS detects the new binary signature and displays the prompt once more. Click **Always Allow** again.
 3. Once **Always Allow** is clicked for each binary, macOS silently grants access for all future operations, MCP tool calls, and background token refreshes.
 
@@ -670,7 +707,7 @@ No action required from users.
 
 ## Security Notes
 
-- Cookies are stored locally in `~/.notebooklm-mcp-cli/profiles/<name>/auth.json`
+- Cookies are stored locally in `~/.notebooklm-mcp-cli/profiles/<name>/cookies.json` (File mode; Protected mode keeps them encrypted in `credentials.enc`)
 - Each browser profile contains your Google login for Gemini Notebook
 - Never share your `auth.json` files or commit them to version control
 - The `cookies.txt` file in the repo is a template - don't commit real cookies

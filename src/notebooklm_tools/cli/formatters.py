@@ -252,6 +252,7 @@ class TableFormatter(Formatter):
                 "completed": ("green", "✓"),
                 "pending": ("yellow", "●"),
                 "in_progress": ("yellow", "●"),
+                "queued": ("yellow", "●"),
                 "failed": ("red", "✗"),
             }
 
@@ -312,6 +313,9 @@ class JsonFormatter(Formatter):
         "video_url",
         "infographic_url",
         "slide_deck_url",
+        "slide_deck_page_count",
+        "comic_url",
+        "comic_page_count",
         "report_content",
         "download_filename",
         "mime_type",

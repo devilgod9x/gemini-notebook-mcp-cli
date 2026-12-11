@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from notebooklm_tools.core.base import BaseClient
+from notebooklm_tools.core.errors import RPCError
 from notebooklm_tools.core.research import ResearchMixin
 
 
@@ -80,6 +81,46 @@ class TestResearchMixinMethods:
 
         assert result == []
 
+    def test_import_rpc_has_no_auth_or_ambiguous_server_replay(self):
+        """An import mutation must not use the generic read-only retry pipeline."""
+        mixin = ResearchMixin(cookies={"test": "cookie"}, csrf_token="test")
+        sources = [{"url": "https://example.org", "title": "Synthetic", "result_type": 1}]
+
+        with (
+            patch.object(mixin, "get_notebook_sources_with_types", return_value=[], create=True),
+            patch.object(mixin, "_call_rpc", return_value=[[]]) as rpc,
+        ):
+            mixin.import_research_sources("notebook-id", "task-id", sources)
+
+        assert rpc.call_count == 1
+        kwargs = rpc.call_args.kwargs
+        assert kwargs["retry_server_errors"] is False
+        assert kwargs["_retry"] is True
+        assert kwargs["_deep_retry"] is True
+
+    @pytest.mark.parametrize("code", [3, 9])
+    def test_import_ambiguous_rpc_never_confirms_unrelated_source(self, code):
+        """An unrelated new source cannot prove this task's import succeeded."""
+        mixin = ResearchMixin(cookies={"test": "cookie"}, csrf_token="test")
+        sources = [{"url": "https://example.org", "title": "Synthetic", "result_type": 1}]
+        with (
+            patch.object(
+                mixin,
+                "get_notebook_sources_with_types",
+                return_value=[{"id": "unrelated-new-source"}],
+                create=True,
+            ) as inventory,
+            patch.object(
+                mixin,
+                "_call_rpc",
+                side_effect=RPCError("provider outcome unknown", error_code=code),
+            ) as rpc,
+            pytest.raises(RPCError),
+        ):
+            mixin.import_research_sources("notebook-id", "original-task-id", sources)
+        rpc.assert_called_once()
+        inventory.assert_not_called()
+
 
 class TestPollResearchMultiTaskFallback:
     """Test Issue #106: poll_research should not return None for multi-task notebooks."""
@@ -148,3 +189,51 @@ class TestPollResearchMultiTaskFallback:
         assert result is not None
         assert result["task_id"] == "deep-task-id"
         assert result["status"] == "in_progress"
+
+
+class TestStartResearchTaskIds:
+    """Verify start_research extracts the correct task_id for fast vs deep mode."""
+
+    def test_deep_research_uses_slot_1_uuid_as_task_id(self):
+        """QA9ei returns [report_token, task_uuid]; slot 1 is the e3bVqc/LBwxtb task UUID."""
+        mixin = ResearchMixin(cookies={"test": "cookie"}, csrf_token="test")
+        mixin._call_rpc = MagicMock(
+            return_value=[
+                "ChBlOTlkMmY0OTJhYzljYzc2EAgaAjBhKgNjdXM",
+                "1df7728e-0aef-44e8-9352-d2fe932d03bb",
+            ]
+        )
+
+        result = mixin.start_research("nb-1", "WASI 2026", source="web", mode="deep")
+
+        assert result is not None
+        assert result["task_id"] == "1df7728e-0aef-44e8-9352-d2fe932d03bb"
+        assert result["report_id"] == "ChBlOTlkMmY0OTJhYzljYzc2EAgaAjBhKgNjdXM"
+
+    def test_fast_research_uses_slot_0_uuid_as_task_id(self):
+        """Ljjv0c returns [task_uuid, None]; slot 0 is the task UUID."""
+        mixin = ResearchMixin(cookies={"test": "cookie"}, csrf_token="test")
+        mixin._call_rpc = MagicMock(return_value=["08b1d2e1-bb70-4a9b-afd7-7dded926d505", None])
+
+        result = mixin.start_research("nb-1", "MCP 2026", source="web", mode="fast")
+
+        assert result is not None
+        assert result["task_id"] == "08b1d2e1-bb70-4a9b-afd7-7dded926d505"
+        assert result["report_id"] is None
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            ["ChBlReportTokenOnly"],
+            ["ChBlReportTokenOnly", None],
+            ["ChBlReportTokenOnly", "   "],
+            ["ChBlReportTokenOnly", 123],
+        ],
+    )
+    def test_deep_research_fails_closed_when_slot_1_missing_or_invalid(self, payload):
+        mixin = ResearchMixin(cookies={"test": "cookie"}, csrf_token="test")
+        mixin._call_rpc = MagicMock(return_value=payload)
+
+        result = mixin.start_research("nb-1", "WASI 2026", source="web", mode="deep")
+
+        assert result is None

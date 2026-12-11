@@ -51,6 +51,11 @@ def _run_batch(
     max_concurrent: int = 5,
 ) -> BatchResult:
     """Execute a function across multiple targets in parallel."""
+    if not isinstance(max_concurrent, int) or not 1 <= max_concurrent <= 8:
+        raise ValidationError(
+            "max_concurrent must be between 1 and 8.",
+            user_message="Concurrency must be between 1 and 8.",
+        )
     results: list[BatchItemResult] = []
 
     with ThreadPoolExecutor(max_workers=min(max_concurrent, len(targets))) as executor:
@@ -241,6 +246,13 @@ def batch_studio(
         max_concurrent: Max parallel (lower for heavy ops)
         confirm: Must be True (generation consumes Studio quota on every target)
     """
+    if artifact_type in ("comic", "site"):
+        # Rejected before target resolution so no API call is made, and before
+        # the confirmation gate so the user is never asked to approve an
+        # unsupported operation.
+        raise ValidationError(
+            f"{artifact_type} creation is not supported in batch/pipeline; use studio_create with confirm.",
+        )
     if not confirm:
         raise ValidationError(
             "Batch studio requires confirm=True.",

@@ -2,8 +2,10 @@
 """Tests for ConversationMixin."""
 
 import json
+from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from notebooklm_tools.core.base import BaseClient
@@ -138,13 +140,153 @@ class TestGetConversationTurns:
             self._answer_turn("a1", 100, "First answer"),
             self._query_turn("q1", 100, "First question"),
         ]
-        with patch.object(mixin, "_call_rpc", return_value=[raw_turns, "token"]):
+        with patch.object(mixin, "_call_rpc", return_value=[raw_turns, None]):
             result = mixin.get_conversation_turns("nb-123", "conv-abc")
 
         assert result == [
             {"turn": 1, "query": "First question", "answer": "First answer"},
             {"turn": 2, "query": "Second question", "answer": "Second answer"},
         ]
+
+    def test_follows_continuation_token_across_pages(self):
+        """The second element of the response is a continuation token. It must
+        be passed back in the request to fetch the older page instead of
+        silently dropping every turn beyond the first page."""
+        mixin = self._make_mixin()
+        newest_page = [
+            self._answer_turn("a2", 200, "Second answer"),
+            self._query_turn("q2", 200, "Second question"),
+        ]
+        oldest_page = [
+            self._answer_turn("a1", 100, "First answer"),
+            self._query_turn("q1", 100, "First question"),
+        ]
+        with patch.object(
+            mixin, "_call_rpc", side_effect=[[newest_page, "t1"], [oldest_page, None]]
+        ) as mock_rpc:
+            result = mixin.get_conversation_turns("nb-123", "conv-abc")
+
+        assert result == [
+            {"turn": 1, "query": "First question", "answer": "First answer"},
+            {"turn": 2, "query": "Second question", "answer": "Second answer"},
+        ]
+        assert mock_rpc.call_count == 2
+        assert len(mock_rpc.call_args_list[0].args[1]) == 5
+        assert mock_rpc.call_args_list[1].args[1][5] == "t1"
+
+    def test_stops_when_continuation_token_repeats(self):
+        """A server that keeps returning the same token must not loop forever."""
+        mixin = self._make_mixin()
+        page = [
+            self._answer_turn("a1", 100, "First answer"),
+            self._query_turn("q1", 100, "First question"),
+        ]
+        with patch.object(mixin, "_call_rpc", side_effect=[[page, "t1"], [page, "t1"]]) as mock_rpc:
+            result = mixin.get_conversation_turns("nb-123", "conv-abc")
+
+        assert mock_rpc.call_count == 2
+        assert result == [{"turn": 1, "query": "First question", "answer": "First answer"}]
+
+    def test_server_ignoring_token_returns_no_duplicates(self):
+        """If slot 5 is ignored, every page is the same newest page with a fresh
+        token. Duplicates must not be added, and the loop must stop early."""
+        mixin = self._make_mixin()
+        page = [
+            self._answer_turn("a1", 100, "First answer"),
+            self._query_turn("q1", 100, "First question"),
+        ]
+        with patch.object(
+            mixin, "_call_rpc", side_effect=[[page, "t1"], [page, "t2"], [page, "t3"]]
+        ) as mock_rpc:
+            result = mixin.get_conversation_turns("nb-123", "conv-abc")
+
+        assert mock_rpc.call_count == 2
+        assert result == [{"turn": 1, "query": "First question", "answer": "First answer"}]
+
+    def test_overlapping_pages_keep_unique_turns_in_order(self):
+        """A page that repeats one pair from the previous page and adds an
+        older pair yields three unique turns, numbered chronologically."""
+        mixin = self._make_mixin()
+        page1 = [
+            self._answer_turn("a3", 300, "Third answer"),
+            self._query_turn("q3", 300, "Third question"),
+            self._answer_turn("a2", 200, "Second answer"),
+            self._query_turn("q2", 200, "Second question"),
+        ]
+        page2 = [
+            self._answer_turn("a2", 200, "Second answer"),
+            self._query_turn("q2", 200, "Second question"),
+            self._answer_turn("a1", 100, "First answer"),
+            self._query_turn("q1", 100, "First question"),
+        ]
+        with patch.object(mixin, "_call_rpc", side_effect=[[page1, "t1"], [page2, None]]):
+            result = mixin.get_conversation_turns("nb-123", "conv-abc")
+
+        assert result == [
+            {"turn": 1, "query": "First question", "answer": "First answer"},
+            {"turn": 2, "query": "Second question", "answer": "Second answer"},
+            {"turn": 3, "query": "Third question", "answer": "Third answer"},
+        ]
+
+    def test_stops_at_page_bound(self, monkeypatch):
+        """A server that always returns new turns and a fresh token is cut off
+        at the bound, with no duplicate turns."""
+        from notebooklm_tools.core import conversation as conversation_module
+
+        monkeypatch.setattr(conversation_module, "_MAX_CONVERSATION_TURN_PAGES", 3)
+        mixin = self._make_mixin()
+        counter = iter(range(1, 100))
+
+        def next_page(*args, **kwargs):
+            n = next(counter)
+            page = [
+                self._answer_turn(f"a{n}", n, f"Answer {n}"),
+                self._query_turn(f"q{n}", n, f"Question {n}"),
+            ]
+            return [page, f"t{n}"]
+
+        with patch.object(mixin, "_call_rpc", side_effect=next_page) as mock_rpc:
+            result = mixin.get_conversation_turns("nb-123", "conv-abc")
+
+        assert mock_rpc.call_count == 3
+        # Pages were served newest-first (page 1 is newest), so the output is
+        # reversed to chronological order.
+        assert [t["query"] for t in result] == ["Question 3", "Question 2", "Question 1"]
+        assert [t["turn"] for t in result] == [1, 2, 3]
+
+    def test_pairs_query_and_answer_split_across_pages(self):
+        """With an odd page size an answer can end one page and its query start
+        the next; pages are accumulated before pairing so they still match."""
+        mixin = self._make_mixin()
+        page1 = [
+            self._answer_turn("a2", 200, "Second answer"),
+            self._query_turn("q2", 200, "Second question"),
+            self._answer_turn("a1", 100, "First answer"),
+        ]
+        page2 = [self._query_turn("q1", 100, "First question")]
+        with patch.object(mixin, "_call_rpc", side_effect=[[page1, "t1"], [page2]]):
+            result = mixin.get_conversation_turns("nb-123", "conv-abc", limit=3)
+
+        assert result == [
+            {"turn": 1, "query": "First question", "answer": "First answer"},
+            {"turn": 2, "query": "Second question", "answer": "Second answer"},
+        ]
+
+    def test_returns_fetched_pages_when_later_page_fails(self):
+        """If an older page errors, keep the turns already fetched."""
+        mixin = self._make_mixin()
+        newest_page = [
+            self._answer_turn("a2", 200, "Second answer"),
+            self._query_turn("q2", 200, "Second question"),
+        ]
+        with patch.object(
+            mixin,
+            "_call_rpc",
+            side_effect=[[newest_page, "t1"], Exception("network error")],
+        ):
+            result = mixin.get_conversation_turns("nb-123", "conv-abc")
+
+        assert result == [{"turn": 1, "query": "Second question", "answer": "Second answer"}]
 
     def test_returns_none_on_empty_turns(self):
         mixin = self._make_mixin()
@@ -190,6 +332,54 @@ class TestGetConversationTurns:
         )
 
 
+class TestGetConversationTurnsRealCapture:
+    """Replay real khqZz responses captured live on 2026-12-08 from a 23-turn
+    test chat (synthetic text; UUIDs and tokens replaced). The server returned
+    three pages of 20, 20 and 6 entries; the last page has no token element.
+    Re-capture with scripts/smoke_conversation_turns.py if the shape changes.
+    """
+
+    FIXTURE = Path(__file__).parent / "fixtures" / "khqzz_three_pages.json"
+    CODE_WORDS = [
+        "ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT", "GOLF", "HOTEL",
+        "INDIA", "JULIET", "KILO", "LIMA", "MIKE", "NOVEMBER", "OSCAR", "PAPA",
+        "QUEBEC", "ROMEO", "SIERRA", "TANGO", "UNIFORM", "VICTOR", "WHISKEY",
+    ]  # fmt: skip
+
+    @staticmethod
+    def _sent_query(i: int) -> str:
+        if i == 5:
+            return (
+                "Q05: What is the code word for entry 5? Keep this markup literal: "
+                "[my list] [/bold] [x] :warning: [/]"
+            )
+        return f"Q{i:02d}: What is the code word for entry {i}? Reply with only the code word."
+
+    def _pages(self) -> list:
+        return json.loads(self.FIXTURE.read_text(encoding="utf-8"))["pages"]
+
+    def test_fixture_has_the_live_shape(self):
+        pages = self._pages()
+        assert [len(p[0]) for p in pages] == [20, 20, 6]
+        assert [len(p) for p in pages] == [2, 2, 1]  # last page: no token element
+
+    def test_rebuilds_all_turns_in_sent_order(self):
+        mixin = ConversationMixin(cookies={"test": "cookie"}, csrf_token="test")
+        with patch.object(mixin, "_call_rpc", side_effect=self._pages()) as mock_rpc:
+            result = mixin.get_conversation_turns("nb-123", "conv-abc")
+
+        assert [t["turn"] for t in result] == list(range(1, 24))
+        assert [t["query"] for t in result] == [self._sent_query(i) for i in range(1, 24)]
+        for i, turn in enumerate(result, start=1):
+            assert f"{self.CODE_WORDS[i - 1]}-{i:02d}" in turn["answer"]
+
+        calls = mock_rpc.call_args_list
+        assert len(calls) == 3
+        assert len(calls[0].args[1]) == 5  # first page: no token slot
+        assert calls[1].args[1][5] == "fixture-token-page-2"
+        assert calls[2].args[1][5] == "fixture-token-page-3"
+
+
 class TestDeleteChatHistory:
     """Test delete_chat_history method."""
 
@@ -227,9 +417,20 @@ class TestDeleteChatHistory:
             mixin.delete_chat_history("nb-123", "conv-456")
         mock_rpc.assert_called_once_with(
             mixin.RPC_DELETE_CHAT_HISTORY,
-            ["nb-123", "conv-456"],
+            [
+                [2, None, [1], [1, None, None, None, None, None, None, None, None, None, [1, 3]]],
+                "conv-456",
+                None,
+                1,
+            ],
             path="/notebook/nb-123",
+            retry_server_errors=False,
         )
+
+
+def _text_chunks(text):
+    """Supply a test body through httpx's text iterator."""
+    return httpx.Response(200, text=text).iter_text
 
 
 class TestQueryUsesServerConversationId:
@@ -245,15 +446,18 @@ class TestQueryUsesServerConversationId:
             patch.object(mixin, "get_conversation_id", return_value="server-conv-id"),
             patch("notebooklm_tools.core.conversation._httpx.Client") as mock_client_class,
         ):
-            mock_response = mock_client_class.return_value.__enter__.return_value.post.return_value
-            mock_response.text = ")]}'\n100\n" + json.dumps(
-                [
+            mock_response = mock_client_class.return_value.__enter__.return_value.stream.return_value.__enter__.return_value
+            mock_response.iter_text.side_effect = _text_chunks(
+                ")]}'\n100\n"
+                + json.dumps(
                     [
-                        "wrb.fr",
-                        None,
-                        json.dumps([["A long answer from the server.", None, [], None, [1]]]),
+                        [
+                            "wrb.fr",
+                            None,
+                            json.dumps([["A long answer from the server.", None, [], None, [1]]]),
+                        ]
                     ]
-                ]
+                )
             )
             mock_response.raise_for_status = lambda: None
 
@@ -263,7 +467,7 @@ class TestQueryUsesServerConversationId:
             call.kwargs for call in mock_client_class.call_args_list if "cookies" in call.kwargs
         ]
         assert len(request_client_calls) == 1
-        assert 0 < request_client_calls[0]["timeout"] <= 120.0
+        assert 0 < request_client_calls[0]["timeout"] <= 120.0 + 1e-9
         assert request_client_calls[0]["cookies"]
         assert request_client_calls[0]["headers"] == {
             "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"
@@ -277,15 +481,18 @@ class TestQueryUsesServerConversationId:
             patch.object(mixin, "get_conversation_id", return_value=None),
             patch("notebooklm_tools.core.conversation._httpx.Client") as mock_client_class,
         ):
-            mock_response = mock_client_class.return_value.__enter__.return_value.post.return_value
-            mock_response.text = ")]}'\n100\n" + json.dumps(
-                [
+            mock_response = mock_client_class.return_value.__enter__.return_value.stream.return_value.__enter__.return_value
+            mock_response.iter_text.side_effect = _text_chunks(
+                ")]}'\n100\n"
+                + json.dumps(
                     [
-                        "wrb.fr",
-                        None,
-                        json.dumps([["A long answer from the server.", None, [], None, [1]]]),
+                        [
+                            "wrb.fr",
+                            None,
+                            json.dumps([["A long answer from the server.", None, [], None, [1]]]),
+                        ]
                     ]
-                ]
+                )
             )
             mock_response.raise_for_status = lambda: None
 
@@ -328,15 +535,18 @@ class TestQueryUsesServerConversationId:
             patch.object(mixin, "get_conversation_id", side_effect=AssertionError),
             patch("notebooklm_tools.core.conversation._httpx.Client") as mock_client_class,
         ):
-            mock_response = mock_client_class.return_value.__enter__.return_value.post.return_value
-            mock_response.text = ")]}'\n100\n" + json.dumps(
-                [
+            mock_response = mock_client_class.return_value.__enter__.return_value.stream.return_value.__enter__.return_value
+            mock_response.iter_text.side_effect = _text_chunks(
+                ")]}'\n100\n"
+                + json.dumps(
                     [
-                        "wrb.fr",
-                        None,
-                        json.dumps([["A fresh answer.", None, [], None, [1]]]),
+                        [
+                            "wrb.fr",
+                            None,
+                            json.dumps([["A fresh answer.", None, [], None, [1]]]),
+                        ]
                     ]
-                ]
+                )
             )
             mock_response.raise_for_status = lambda: None
 
@@ -360,9 +570,12 @@ class TestQueryUsesServerConversationId:
             patch.object(mixin, "get_conversation_id", side_effect=AssertionError),
             patch("notebooklm_tools.core.conversation._httpx.Client") as mock_client_class,
         ):
-            mock_response = mock_client_class.return_value.__enter__.return_value.post.return_value
-            mock_response.text = ")]}'\n100\n" + json.dumps(
-                [["wrb.fr", None, json.dumps([["An Enterprise answer.", None, [], None, [1]]])]]
+            mock_response = mock_client_class.return_value.__enter__.return_value.stream.return_value.__enter__.return_value
+            mock_response.iter_text.side_effect = _text_chunks(
+                ")]}'\n100\n"
+                + json.dumps(
+                    [["wrb.fr", None, json.dumps([["An Enterprise answer.", None, [], None, [1]]])]]
+                )
             )
             mock_response.raise_for_status = lambda: None
 
@@ -383,9 +596,10 @@ class TestQueryUsesServerConversationId:
             patch("notebooklm_tools.core.conversation.time.monotonic", return_value=100.0),
             patch("notebooklm_tools.core.conversation._httpx.Client") as mock_client_class,
         ):
-            mock_response = mock_client_class.return_value.__enter__.return_value.post.return_value
-            mock_response.text = ")]}'\n100\n" + json.dumps(
-                [["wrb.fr", None, json.dumps([["An answer.", None, [], None, [1]]])]]
+            mock_response = mock_client_class.return_value.__enter__.return_value.stream.return_value.__enter__.return_value
+            mock_response.iter_text.side_effect = _text_chunks(
+                ")]}'\n100\n"
+                + json.dumps([["wrb.fr", None, json.dumps([["An answer.", None, [], None, [1]]])]])
             )
             mock_response.raise_for_status = lambda: None
 
@@ -397,6 +611,97 @@ class TestQueryUsesServerConversationId:
             call.kwargs for call in mock_client_class.call_args_list if "cookies" in call.kwargs
         ]
         assert request_client_calls[0]["timeout"] == 45.0
+
+    def test_consumer_query_encodes_9_slot_streamed_payload(self):
+        """Consumer GenerateFreeFormStreamed encodes the full 9-slot request array,
+        including the 4-slot client capability descriptor at [3], notebook_id at [7],
+        and mode flag 1 at [8]."""
+        import urllib.parse
+
+        mixin = self._make_mixin()
+        with (
+            patch.object(mixin, "get_conversation_id", return_value="server-conv-id"),
+            patch("notebooklm_tools.core.conversation._httpx.Client") as mock_client_class,
+        ):
+            mock_post = mock_client_class.return_value.__enter__.return_value.stream
+            mock_post.return_value.__enter__.return_value.iter_text.side_effect = _text_chunks(
+                ")]}'\n100\n"
+                + json.dumps(
+                    [["wrb.fr", None, json.dumps([["A grounded answer.", None, [], None, [1]]])]]
+                )
+            )
+            mock_post.return_value.__enter__.return_value.raise_for_status = lambda: None
+
+            mixin.query("nb-123", "What changed?", source_ids=["src-1", "src-2"])
+
+        post_body = mock_post.call_args.kwargs["content"]
+        parsed_form = urllib.parse.parse_qs(post_body)
+        outer_f_req = json.loads(parsed_form["f.req"][0])
+        assert outer_f_req[0] is None
+        params = json.loads(outer_f_req[1])
+        assert len(params) == 9
+        assert params == [
+            [[["src-1"]], [["src-2"]]],
+            "What changed?",
+            None,
+            [2, None, [1], [1, None, None, None, None, None, None, None, None, None, [1, 3]]],
+            "server-conv-id",
+            None,
+            None,
+            "nb-123",
+            1,
+        ]
+
+    def test_enterprise_query_keeps_3_slot_resource_payload(self):
+        """Enterprise GenerateFreeFormStreamed retains its 3-slot resource_name payload."""
+        import urllib.parse
+
+        mixin = ConversationMixin(cookies={"test": "cookie"}, csrf_token="test")
+        mixin._is_enterprise = lambda: True
+        mixin._enterprise_project_id = "project-123"
+        mixin._location = "global"
+        with patch("notebooklm_tools.core.conversation._httpx.Client") as mock_client_class:
+            mock_post = mock_client_class.return_value.__enter__.return_value.stream
+            mock_post.return_value.__enter__.return_value.iter_text.side_effect = _text_chunks(
+                ")]}'\n100\n"
+                + json.dumps(
+                    [["wrb.fr", None, json.dumps([["Enterprise answer.", None, [], None, [1]]])]]
+                )
+            )
+            mock_post.return_value.__enter__.return_value.raise_for_status = lambda: None
+
+            mixin.query("nb-123", "Enterprise question?", source_ids=["src-1"])
+
+        post_body = mock_post.call_args.kwargs["content"]
+        parsed_form = urllib.parse.parse_qs(post_body)
+        outer_f_req = json.loads(parsed_form["f.req"][0])
+        params = json.loads(outer_f_req[1])
+        assert params == [
+            [[["src-1"]]],
+            "Enterprise question?",
+            {"70000": "projects/project-123/locations/global/notebooks/nb-123"},
+        ]
+
+
+@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
+def test_query_preserves_unicode_separators_in_streamed_answer(separator):
+    answer = f"First paragraph.{separator}Second paragraph."
+    inner = json.dumps([[answer, None, [], None, [1]]], ensure_ascii=False)
+    frame = json.dumps([["wrb.fr", None, inner]], ensure_ascii=False).encode()
+    body = b")]}'\n" + str(len(frame)).encode() + b"\n" + frame
+
+    class ChunkedBody(httpx.SyncByteStream):
+        def __iter__(self):
+            for offset in range(0, len(body), 2):
+                yield body[offset : offset + 2]
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=ChunkedBody()))
+    client = httpx.Client(transport=transport)
+    mixin = ConversationMixin(cookies={"test": "cookie"}, csrf_token="test")
+    with patch("notebooklm_tools.core.conversation._httpx.Client", return_value=client):
+        result = mixin.query("nb-123", "Hello?", source_ids=["src-1"], conversation_id="conv-1")
+
+    assert result["answer"] == answer
 
 
 class TestConversationMixinMethods:
@@ -459,6 +764,27 @@ class TestConversationMixinMethods:
 
         assert parsed_answer == answer_text
         assert citation_data == {}
+
+    def test_parse_query_response_accepts_streamed_lines(self):
+        """An iterable of lines (httpx iter_lines) parses the same as the full body."""
+        mixin = ConversationMixin(cookies={"test": "cookie"}, csrf_token="test")
+        parts = [")]}'", ""]
+        answer = ""
+        for i in range(6):
+            answer += f"Sentence {i}. "
+            text = answer if i % 2 else f"thinking {i}"
+            kind = 1 if i % 2 else 2
+            inner = json.dumps([[text, None, ["conv-1", "h", 1], None, [[], None, None, [], kind]]])
+            chunk = json.dumps([["wrb.fr", None, inner]])
+            parts += [str(len(chunk)), chunk]
+        body = "\n".join(parts)
+
+        from_text = mixin._parse_query_response(body)
+        from_lines = mixin._parse_query_response(iter(body.split("\n")))
+
+        assert from_lines == from_text
+        assert from_lines[0] == answer
+        assert from_lines[2] == "conv-1"
 
     def test_extract_answer_from_chunk_handles_invalid_json(self):
         """Test that _extract_answer_from_chunk handles invalid JSON."""

@@ -2,10 +2,13 @@
 
 import json
 from unittest.mock import MagicMock
+from uuid import UUID
 
 import pytest
 
+from notebooklm_tools.core import constants
 from notebooklm_tools.core.errors import ResourceExhaustedError, RPCDriftError, RPCError
+from notebooklm_tools.services import studio as studio_module
 from notebooklm_tools.services.errors import ServiceError, ValidationError
 from notebooklm_tools.services.studio import (
     VALID_ARTIFACT_TYPES,
@@ -16,6 +19,7 @@ from notebooklm_tools.services.studio import (
     rename_artifact,
     resolve_code,
     revise_artifact,
+    revise_comic,
     validate_artifact_type,
 )
 
@@ -273,6 +277,19 @@ class TestCreateArtifact:
         err = exc_info.value
         assert "SomeErrorDetail" in err.user_message
         assert "code 7" in err.user_message
+
+    def test_other_artifact_invalid_argument_keeps_generic_message(self, mock_client):
+        """INVALID_ARGUMENT on other artifact types is not mistaken for the data table case."""
+        mock_client.create_infographic.side_effect = RPCError(
+            "API error (code 3): INVALID_ARGUMENT",
+            error_code=3,
+        )
+        with pytest.raises(ServiceError) as exc_info:
+            create_artifact(mock_client, "nb-1", "infographic")
+
+        err = exc_info.value
+        assert "no longer offers" not in err.user_message
+        assert err.hint is None
 
     def test_drift_error_propagates_verbatim(self, mock_client):
         """RPCDriftError must be wrapped in ServiceError but preserve its message."""
@@ -673,3 +690,539 @@ class TestStudioStatusSourceIds:
         ]
         result = get_studio_status(mock_client, "nb-1")
         assert result["artifacts"][0]["source_ids"] == []
+
+
+class TestDataTableChatFallback:
+    """Data table creation falls back to the notebook chat when Studio rejects type 9."""
+
+    @pytest.fixture(autouse=True)
+    def fast_polling(self, monkeypatch):
+        monkeypatch.setattr(studio_module, "_DATA_TABLE_CHAT_POLL_INTERVAL", 0)
+        monkeypatch.setattr(studio_module, "_DATA_TABLE_CHAT_POLL_ATTEMPTS", 3)
+        monkeypatch.setattr(studio_module, "uuid4", lambda: UUID(hex="123456789abc" + "0" * 20))
+
+    @pytest.fixture
+    def rejected_client(self, mock_client):
+        mock_client.create_data_table.side_effect = RPCError(
+            "API error (code 3): INVALID_ARGUMENT",
+            error_code=3,
+        )
+        mock_client.query.return_value = {"answer": "I created Topics.xlsx in Studio."}
+        return mock_client
+
+    @staticmethod
+    def _artifact(artifact_id, artifact_type="data_table_xlsx", status="completed"):
+        return {
+            "artifact_id": artifact_id,
+            "type": artifact_type,
+            "status": status,
+            "title": f"{artifact_id}.xlsx",
+            "download_filename": f"{artifact_id}.xlsx",
+        }
+
+    def test_returns_new_excel_artifact(self, rejected_client):
+        old = self._artifact("old-xlsx")
+        new = self._artifact("new-xlsx")
+        new["download_filename"] = "nlm-data-table-123456789abc.xlsx"
+        rejected_client.poll_studio_status.return_value = [old, new]
+
+        result = create_artifact(
+            rejected_client,
+            "nb-1",
+            "data_table",
+            description="One row per topic",
+            language="de",
+        )
+
+        assert result["artifact_type"] == "data_table"
+        assert result["artifact_id"] == "new-xlsx"
+        assert result["status"] == "completed"
+        assert "Excel file (nlm-data-table-123456789abc.xlsx)" in result["message"]
+
+        args, kwargs = rejected_client.query.call_args
+        assert args[0] == "nb-1"
+        assert "Excel file" in args[1]
+        assert '"nlm-data-table-123456789abc.xlsx"' in args[1]
+        assert "One row per topic" in args[1]
+        assert "'de'" in args[1]
+        assert kwargs["source_ids"] == ["src-1", "src-2"]
+        assert kwargs["new_conversation"] is True
+        assert kwargs["timeout"] == studio_module._DATA_TABLE_CHAT_TIMEOUT
+
+    def test_ignores_other_requests_workbook(self, rejected_client):
+        unrelated = self._artifact("another-request")
+        requested = self._artifact("requested")
+        requested["download_filename"] = "nlm-data-table-123456789abc.xlsx"
+        rejected_client.poll_studio_status.return_value = [unrelated, requested]
+
+        result = create_artifact(rejected_client, "nb-1", "data_table", description="desc")
+
+        assert result["artifact_id"] == "requested"
+
+    def test_detailed_invalid_argument_does_not_use_chat(self, rejected_client):
+        rejected_client.create_data_table.side_effect = RPCError(
+            "API error (code 3): Notebook has too many sources",
+            error_code=3,
+            detail_type="type.googleapis.com/UserDisplayableError",
+        )
+
+        with pytest.raises(ServiceError) as exc_info:
+            create_artifact(rejected_client, "nb-1", "data_table", description="desc")
+
+        assert "Notebook has too many sources" in exc_info.value.user_message
+        rejected_client.query.assert_not_called()
+
+    def test_whitespace_only_description_does_not_create_artifact(self, rejected_client):
+        with pytest.raises(ValidationError, match="description is required"):
+            create_artifact(rejected_client, "nb-1", "data_table", description="  ")
+
+        rejected_client.create_data_table.assert_not_called()
+        rejected_client.query.assert_not_called()
+
+    def test_ignores_existing_and_non_excel_artifacts_until_table_appears(self, rejected_client):
+        old = self._artifact("old-xlsx")
+        report = self._artifact("new-report", artifact_type="report")
+        new = self._artifact("new-xlsx", status="in_progress")
+        report["title"] = new["title"] = "nlm-data-table-123456789abc.xlsx"
+        rejected_client.poll_studio_status.side_effect = [
+            [old],
+            [old, report],
+            [old, report, new],
+        ]
+
+        result = create_artifact(rejected_client, "nb-1", "data_table", description="desc")
+
+        assert result["artifact_id"] == "new-xlsx"
+        assert result["status"] == "in_progress"
+        assert rejected_client.poll_studio_status.call_count == 3
+
+    def test_no_new_excel_file_raises_with_chat_answer(self, rejected_client):
+        rejected_client.poll_studio_status.return_value = [self._artifact("another-request")]
+
+        with pytest.raises(ServiceError) as exc_info:
+            create_artifact(rejected_client, "nb-1", "data_table", description="desc")
+
+        err = exc_info.value
+        assert "expected Excel file" in err.user_message
+        assert "I created Topics.xlsx in Studio." in err.user_message
+        assert "nlm studio status" in err.hint
+        assert rejected_client.poll_studio_status.call_count == 3
+
+    def test_chat_request_failure_raises_with_manual_route_hint(self, rejected_client):
+        rejected_client.poll_studio_status.return_value = []
+        rejected_client.query.side_effect = TimeoutError("query deadline expired")
+
+        with pytest.raises(ServiceError) as exc_info:
+            create_artifact(rejected_client, "nb-1", "data_table", description="desc")
+
+        err = exc_info.value
+        assert "Studio rejected the request" in err.user_message
+        assert "chat request for an Excel file failed" in err.user_message
+        assert "Excel file in the notebook chat yourself" in err.hint
+
+    def test_rate_limit_during_chat_keeps_retry_hint(self, rejected_client):
+        rejected_client.poll_studio_status.return_value = []
+        rejected_client.query.side_effect = ResourceExhaustedError(
+            "API error (code 8): Too many requests"
+        )
+
+        with pytest.raises(ServiceError) as exc_info:
+            create_artifact(rejected_client, "nb-1", "data_table", description="desc")
+
+        assert "Rate limited" in exc_info.value.user_message
+
+    def test_other_rpc_errors_do_not_use_chat(self, mock_client):
+        mock_client.create_data_table.side_effect = RPCError(
+            "API error (code 7): PERMISSION_DENIED",
+            error_code=7,
+        )
+
+        with pytest.raises(ServiceError) as exc_info:
+            create_artifact(mock_client, "nb-1", "data_table", description="desc")
+
+        assert "code 7" in exc_info.value.user_message
+        mock_client.query.assert_not_called()
+
+    def test_studio_success_does_not_use_chat(self, mock_client):
+        result = create_artifact(mock_client, "nb-1", "data_table", description="desc")
+
+        assert result["artifact_id"] == "art-8"
+        assert result["message"] == "Data Table generation started."
+        mock_client.query.assert_not_called()
+
+
+class TestComicCreate:
+    """Comic creation: validation before dispatch, and exact client kwargs."""
+
+    def test_dispatch_passes_exact_kwargs(self, mock_client):
+        mock_client.create_comic.return_value = {"artifact_id": "c-1", "status": "queued"}
+
+        result = create_artifact(
+            mock_client,
+            "nb-1",
+            "comic",
+            source_ids=["src-1"],
+            comic_style="kawaii",
+            comic_length="long",
+            orientation="portrait",
+            language="fr",
+            focus_prompt="Make it funny",
+        )
+
+        mock_client.create_comic.assert_called_once_with(
+            "nb-1",
+            source_ids=["src-1"],
+            comic_style_code=2,
+            comic_length_code=3,
+            portrait=True,
+            language="fr",
+            focus_prompt="Make it funny",
+        )
+        assert result["artifact_type"] == "comic"
+        assert result["artifact_id"] == "c-1"
+        assert result["status"] == "queued"
+
+    def test_defaults_are_default_style_medium_landscape(self, mock_client):
+        mock_client.create_comic.return_value = {"artifact_id": "c-1", "status": "queued"}
+
+        create_artifact(mock_client, "nb-1", "comic", source_ids=["src-1"])
+
+        mock_client.create_comic.assert_called_once_with(
+            "nb-1",
+            source_ids=["src-1"],
+            comic_style_code=constants.COMIC_STYLE_DEFAULT,
+            comic_length_code=constants.COMIC_LENGTH_MEDIUM,
+            portrait=False,
+            language="en",
+            focus_prompt="",
+        )
+
+    def test_prompt_of_exactly_5000_chars_is_accepted(self, mock_client):
+        mock_client.create_comic.return_value = {"artifact_id": "c-1", "status": "queued"}
+
+        create_artifact(mock_client, "nb-1", "comic", source_ids=["src-1"], focus_prompt="x" * 5000)
+
+        assert len(mock_client.create_comic.call_args.kwargs["focus_prompt"]) == 5000
+
+    @pytest.mark.parametrize(
+        ("kwargs", "message"),
+        [
+            ({"focus_prompt": "x" * 5001}, "at most 5000 characters"),
+            ({"orientation": "square"}, "orientation"),
+            ({"comic_style": "neon"}, "comic style"),
+            ({"comic_length": "short"}, "comic length"),
+        ],
+        ids=["prompt-too-long", "square", "bad-style", "bad-length"],
+    )
+    def test_invalid_options_raise_before_any_api_call(self, mock_client, kwargs, message):
+        with pytest.raises(ValidationError, match=message):
+            create_artifact(mock_client, "nb-1", "comic", source_ids=["src-1"], **kwargs)
+
+        mock_client.get_notebook_sources_with_types.assert_not_called()
+        mock_client.create_comic.assert_not_called()
+
+    def test_comic_style_does_not_change_video_visual_style(self, mock_client):
+        mock_client.create_video_overview.return_value = {"artifact_id": "v-1", "status": "queued"}
+
+        create_artifact(mock_client, "nb-1", "video", source_ids=["src-1"], comic_style="fantasy")
+
+        kwargs = mock_client.create_video_overview.call_args.kwargs
+        assert kwargs["visual_style_code"] == constants.VIDEO_STYLES.get_code("auto_select")
+
+    def test_rpc_error_on_comic_gives_rollout_hint(self, mock_client):
+        mock_client.create_comic.side_effect = RPCError("boom", error_code=3)
+
+        with pytest.raises(ServiceError) as exc_info:
+            create_artifact(mock_client, "nb-1", "comic", source_ids=["src-1"])
+
+        assert "rolled out per Google account" in exc_info.value.hint
+
+    def test_missing_artifact_id_on_comic_gives_rollout_hint(self, mock_client):
+        mock_client.create_comic.return_value = {"status": "unknown"}
+
+        with pytest.raises(ServiceError) as exc_info:
+            create_artifact(mock_client, "nb-1", "comic", source_ids=["src-1"])
+
+        assert "rolled out per Google account" in exc_info.value.hint
+
+
+class TestComicStatusFields:
+    def test_comic_url_page_count_and_queued_count(self, mock_client):
+        mock_client.poll_studio_status.return_value = [
+            {
+                "artifact_id": "c-1",
+                "type": "comic",
+                "status": "completed",
+                "title": "Comic",
+                "comic_url": "https://example.com/comic.pdf",
+                "comic_page_count": 5,
+            },
+            {"artifact_id": "c-2", "type": "comic", "status": "queued", "title": "Next"},
+        ]
+
+        result = get_studio_status(mock_client, "nb-1")
+
+        by_id = {a["artifact_id"]: a for a in result["artifacts"] if "artifact_id" in a}
+        assert by_id["c-1"]["comic_url"] == "https://example.com/comic.pdf"
+        assert by_id["c-1"]["comic_page_count"] == 5
+        assert by_id["c-2"]["comic_url"] is None
+        assert by_id["c-2"]["comic_page_count"] is None
+        assert result["queued"] == 1
+
+
+def _comic(status="completed", pages=5):
+    return [
+        {"artifact_id": "c-1", "type": "comic", "status": status, "comic_page_count": pages},
+    ]
+
+
+class TestComicRevise:
+    @pytest.fixture
+    def comic_client(self, mock_client):
+        mock_client.poll_studio_status.return_value = _comic()
+        mock_client.revise_comic.return_value = {"artifact_id": "c-2", "status": "in_progress"}
+        return mock_client
+
+    @pytest.mark.parametrize(
+        ("changes", "expected"),
+        [
+            (
+                {"page_instructions": [{"slide": 2, "instruction": "night"}]},
+                ([(1, "night")], [], None),
+            ),
+            ({"delete_pages": [2]}, ([], [], [0, 2, 3, 4])),
+            (
+                {"add_pages": [{"after": 2, "instruction": "new"}]},
+                ([], ["new"], [0, 1, -1, 2, 3, 4]),
+            ),
+            ({"page_order": [3, 1, 2, 4, 5]}, ([], [], [2, 0, 1, 3, 4])),
+            (
+                {
+                    "page_instructions": [{"slide": 3, "instruction": "green"}],
+                    "add_pages": [
+                        {"after": 5, "instruction": "end"},
+                        {"after": 0, "instruction": "cover"},
+                    ],
+                    "delete_pages": [4],
+                    "page_order": [5, 1, 2, 3],
+                },
+                ([(2, "green")], ["cover", "end"], [-1, 4, -1, 0, 1, 2]),
+            ),
+        ],
+    )
+    def test_builds_wire_changes(self, comic_client, changes, expected):
+        result = revise_comic(comic_client, "nb-1", "c-1", **changes)
+
+        comic_client.revise_comic.assert_called_once_with("c-1", *expected)
+        assert result["artifact_type"] == "comic"
+        assert result["artifact_id"] == "c-2"
+
+    @pytest.mark.parametrize(
+        ("changes", "message"),
+        [
+            ({}, "Nothing to change"),
+            ({"page_instructions": [{"slide": 6, "instruction": "x"}]}, "not a page"),
+            ({"page_instructions": [{"slide": 1, "instruction": ""}]}, "must not be empty"),
+            ({"delete_pages": [0]}, "not a page"),
+            ({"delete_pages": [1, 2, 3, 4, 5]}, "at least one page"),
+            ({"delete_pages": [2, 2]}, "more than once"),
+            (
+                {"delete_pages": [2], "page_instructions": [{"slide": 2, "instruction": "x"}]},
+                "both edited and deleted",
+            ),
+            ({"add_pages": [{"after": 9, "instruction": "x"}]}, "'after' must be"),
+            ({"add_pages": [{"after": 1, "instruction": ""}]}, "needs an instruction"),
+            ({"page_order": [1, 2]}, "exactly once"),
+            ({"page_order": [1, 2, 3, 4, 5]}, "Nothing to change"),
+        ],
+    )
+    def test_rejects_invalid_changes(self, comic_client, changes, message):
+        with pytest.raises(ValidationError, match=message):
+            revise_comic(comic_client, "nb-1", "c-1", **changes)
+
+        comic_client.revise_comic.assert_not_called()
+
+    def test_rejects_unfinished_comic(self, comic_client):
+        comic_client.poll_studio_status.return_value = _comic(status="in_progress")
+
+        with pytest.raises(ValidationError, match="only a completed comic"):
+            revise_comic(comic_client, "nb-1", "c-1", delete_pages=[1])
+
+    def test_revise_artifact_routes_comics(self, comic_client):
+        revise_artifact(comic_client, "c-1", [{"slide": 1, "instruction": "x"}], notebook_id="nb-1")
+
+        comic_client.revise_comic.assert_called_once_with("c-1", [(0, "x")], [], None)
+        comic_client.revise_slide_deck.assert_not_called()
+
+    def test_revise_rejects_other_types(self, mock_client):
+        mock_client.poll_studio_status.return_value = [
+            {"artifact_id": "a-1", "type": "audio", "status": "completed"},
+        ]
+
+        with pytest.raises(ValidationError, match="slide decks and comics only"):
+            revise_artifact(
+                mock_client, "a-1", [{"slide": 1, "instruction": "x"}], notebook_id="nb-1"
+            )
+
+    def test_page_changes_rejected_for_slide_decks(self, mock_client):
+        mock_client.poll_studio_status.return_value = [
+            {"artifact_id": "d-1", "type": "slide_deck", "status": "completed"},
+        ]
+
+        with pytest.raises(ValidationError, match="comics only"):
+            revise_artifact(mock_client, "d-1", notebook_id="nb-1", delete_pages=[1])
+
+        mock_client.revise_slide_deck.assert_not_called()
+
+    def test_revise_accepts_slide_deck_when_notebook_given(self, mock_client):
+        mock_client.poll_studio_status.return_value = [
+            {"artifact_id": "d-1", "type": "slide_deck", "status": "completed"},
+        ]
+        mock_client.revise_slide_deck.return_value = {"artifact_id": "d-2", "status": "in_progress"}
+
+        result = revise_artifact(
+            mock_client,
+            "d-1",
+            [{"slide": 1, "instruction": "Tighten"}],
+            notebook_id="nb-1",
+        )
+
+        assert result["artifact_id"] == "d-2"
+
+    def test_revise_without_notebook_skips_type_lookup(self, mock_client):
+        mock_client.revise_slide_deck.return_value = {"artifact_id": "d-2", "status": "in_progress"}
+
+        revise_artifact(mock_client, "c-1", [{"slide": 1, "instruction": "Tighten"}])
+
+        mock_client.poll_studio_status.assert_not_called()
+
+
+class TestDeleteFalseSuccess:
+    def test_false_delete_raises_service_error(self, mock_client):
+        mock_client.delete_studio_artifact.return_value = False
+
+        with pytest.raises(ServiceError):
+            delete_artifact(mock_client, "comic-1", "nb-1")
+
+
+class TestCreateSiteService:
+    """Service-layer tests for interactive site creation."""
+
+    def test_create_site_dispatches_to_client(self, mock_client):
+        mock_client.get_notebook_sources_with_types.return_value = [{"id": "src-1"}]
+        mock_client.create_site.return_value = {
+            "artifact_id": "site-1",
+            "status": "queued",
+            "type": "site",
+            "language": "en",
+        }
+
+        result = create_artifact(
+            mock_client,
+            "nb-1",
+            "site",
+            focus_prompt="Build a playful kids science arcade",
+            language="en",
+        )
+
+        mock_client.create_site.assert_called_once_with(
+            "nb-1",
+            source_ids=["src-1"],
+            language="en",
+            focus_prompt="Build a playful kids science arcade",
+        )
+        assert result["artifact_id"] == "site-1"
+        assert result["artifact_type"] == "site"
+        assert result["status"] == "queued"
+
+    def test_create_site_requires_focus_prompt(self, mock_client):
+        with pytest.raises(ValidationError, match="focus_prompt is required for site"):
+            create_artifact(mock_client, "nb-1", "site", focus_prompt="   ")
+
+    def test_create_site_accepts_custom_prompt_fallback(self, mock_client):
+        mock_client.create_site.return_value = {
+            "artifact_id": "site-2",
+            "status": "queued",
+            "type": "site",
+            "language": "fr",
+        }
+
+        result = create_artifact(
+            mock_client,
+            "nb-1",
+            "site",
+            source_ids=["src-1"],
+            custom_prompt="Construire un guide interactif",
+            language="fr",
+        )
+
+        mock_client.create_site.assert_called_once_with(
+            "nb-1",
+            source_ids=["src-1"],
+            language="fr",
+            focus_prompt="Construire un guide interactif",
+        )
+        assert result["artifact_id"] == "site-2"
+
+    def test_create_site_rpc_error_attaches_rollout_hint(self, mock_client):
+        from notebooklm_tools.core.errors import RPCError
+
+        mock_client.create_site.side_effect = RPCError("rejected", error_code=7)
+
+        with pytest.raises(ServiceError) as exc_info:
+            create_artifact(
+                mock_client,
+                "nb-1",
+                "site",
+                source_ids=["src-1"],
+                focus_prompt="Build a dashboard",
+            )
+
+        assert exc_info.value.hint and "18+" in exc_info.value.hint
+
+    def test_create_site_whitespace_focus_falls_back_to_custom_prompt(self, mock_client):
+        mock_client.create_site.return_value = {
+            "artifact_id": "site-3",
+            "status": "queued",
+            "type": "site",
+            "language": "en",
+        }
+
+        result = create_artifact(
+            mock_client,
+            "nb-1",
+            "site",
+            source_ids=["src-1"],
+            focus_prompt="   ",
+            custom_prompt="Interactive study board",
+        )
+
+        assert mock_client.create_site.call_args.kwargs["focus_prompt"] == "Interactive study board"
+        assert result["artifact_id"] == "site-3"
+
+    def test_create_site_missing_artifact_id_attaches_rollout_hint(self, mock_client):
+        mock_client.create_site.return_value = None
+
+        with pytest.raises(ServiceError) as exc_info:
+            create_artifact(
+                mock_client,
+                "nb-1",
+                "site",
+                source_ids=["src-1"],
+                focus_prompt="Interactive guide",
+            )
+
+        assert exc_info.value.hint and "18+" in exc_info.value.hint
+
+    def test_revise_artifact_rejects_site(self, mock_client):
+        mock_client.poll_studio_status.return_value = [
+            {"artifact_id": "site-1", "type": "site", "status": "completed"}
+        ]
+
+        with pytest.raises(ValidationError, match="slide decks and comics"):
+            revise_artifact(
+                mock_client,
+                "site-1",
+                [{"slide": 1, "instruction": "Change theme"}],
+                notebook_id="nb-1",
+            )
