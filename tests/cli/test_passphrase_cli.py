@@ -159,6 +159,79 @@ def test_login_cleanup_removes_browser_only_for_passphrase_profiles(fake_credent
     assert not browser.exists()
 
 
+def test_rename_refuses_passphrase_profile(fake_credential_store):
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    with pytest.raises(ServiceError):
+        auth_storage.rename_profile(PROFILE, "renamed")
+    assert auth_storage.profile_has_passphrase(PROFILE)
+
+
+def test_default_profile_root_mirror_removed(fake_credential_store):
+    import time
+
+    from notebooklm_tools.core.auth import AuthTokens, save_tokens_to_cache
+
+    tokens = AuthTokens(
+        cookies={"SID": "s1"}, csrf_token="c1", session_id="x1", extracted_at=time.time()
+    )
+    save_tokens_to_cache(tokens, silent=True, profile_name="default")
+    root_auth = get_storage_dir() / "auth.json"
+    assert root_auth.exists()  # file mode mirrors the default profile
+    auth_storage.set_profile_passphrase(PASS1, "default")
+    assert not root_auth.exists()
+    assert not (get_profile_dir("default") / "cookies.json").exists()
+
+
+def test_mcp_listing_and_hint_with_a_passphrase_profile(fake_credential_store):
+    from notebooklm_tools.mcp.tools.auth import _credential_store_hint
+    from notebooklm_tools.services import profiles
+
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    AuthManager("plain").save_profile(cookies=COOKIES, email="other@example.com")
+    new_process()  # the MCP server never registers a provider
+    rows = {row["name"]: row for row in profiles.list_profiles()}
+    assert rows[PROFILE]["email"] == "me@example.com"
+    assert rows["plain"]["email"] == "other@example.com"
+    assert profiles.profile_storage_status(PROFILE)["passphrase"] is True
+    assert AuthManager("plain").load_profile(force_reload=True).cookies == COOKIES
+    with pytest.raises(PassphraseRequiredError) as info:
+        AuthManager(PROFILE).load_profile(force_reload=True)
+    assert "passphrase" in _credential_store_hint(info.value)
+    assert "locked" not in _credential_store_hint(info.value)
+
+
+def test_cli_interactive_flow_through_the_entry_point(fake_credential_store, monkeypatch):
+    """Through the real typer callback: set, change, then a command that decrypts."""
+    import notebooklm_tools.cli.passphrase as cli_pp
+
+    answers: list[str] = []
+    monkeypatch.setattr(cli_pp, "stdin_is_terminal", lambda: True)
+    monkeypatch.setattr(cli_pp.getpass, "getpass", lambda prompt="": answers.pop(0))
+    runner = CliRunner()
+    make_profile()
+
+    answers[:] = [PASS1, PASS1]
+    added = runner.invoke(app, ["auth", "passphrase", "set", "--profile", PROFILE, "--yes"])
+    assert added.exit_code == 0, added.output
+    assert not answers and auth_storage.profile_has_passphrase(PROFILE)
+
+    new_process()
+    answers[:] = [PASS1, "second passphrase", "second passphrase"]  # current, new, repeat
+    changed = runner.invoke(app, ["auth", "passphrase", "set", "--profile", PROFILE])
+    assert changed.exit_code == 0, changed.output
+    assert not answers
+
+    new_process()
+    answers[:] = ["second passphrase"]
+    to_file = runner.invoke(app, ["auth", "storage", "set", "file", "--profile", PROFILE])
+    assert to_file.exit_code == 0, to_file.output
+    assert not answers  # asked exactly once
+    assert (get_profile_dir(PROFILE) / "cookies.json").exists()
+    assert not auth_storage.profile_has_passphrase(PROFILE)
+
+
 def test_cli_passphrase_set_needs_terminal():
     result = CliRunner().invoke(app, ["auth", "passphrase", "set", "--profile", PROFILE])
     assert result.exit_code == 3

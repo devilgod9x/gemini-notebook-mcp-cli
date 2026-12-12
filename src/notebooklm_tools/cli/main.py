@@ -1254,11 +1254,9 @@ _PASSPHRASE_WARNING = (
 
 
 def _require_terminal_for_passphrase() -> None:
-    import sys
+    from notebooklm_tools.cli.passphrase import EXIT_PASSPHRASE_REQUIRED, stdin_is_terminal
 
-    from notebooklm_tools.cli.passphrase import EXIT_PASSPHRASE_REQUIRED
-
-    if not sys.stdin.isatty():
+    if not stdin_is_terminal():
         console.print("[red]Error:[/red] Run this command in an interactive terminal.")
         raise typer.Exit(EXIT_PASSPHRASE_REQUIRED)
 
@@ -1303,6 +1301,12 @@ def passphrase_set(
     console.print(f"[green]✓[/green] {result['message']}")
     for path in result["removed_browser_dirs"]:
         console.print(f"[green]✓[/green] Removed saved browser login: {path}")
+
+    # Old plain login backups would bypass the passphrase just like the browser login.
+    from notebooklm_tools.cli.protection_flow import offer_plain_backup_cleanup
+    from notebooklm_tools.services.auth_storage import find_plain_backup_files
+
+    offer_plain_backup_cleanup(find_plain_backup_files(result["profile"]))
 
 
 @passphrase_app.command("remove")

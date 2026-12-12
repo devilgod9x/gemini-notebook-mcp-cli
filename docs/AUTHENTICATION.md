@@ -503,7 +503,7 @@ nlm auth storage status               # shows "Passphrase: on"
 - **The saved browser login is deleted** when you add a passphrase (it is a separate,
   unencrypted Google session that would bypass it), and again after every `nlm login` of
   that profile. Automatic headless refresh and `nlm auth refresh` are therefore off:
-  when the session expires, run `nlm login`. `nlm auth refresh --http-only` still works.
+  when the session expires, run `nlm login`.
 - **A forgotten passphrase cannot be recovered.** Delete the profile
   (`nlm login profile delete <name>`) and log in again; or
   `nlm auth storage resolve file --discard-inaccessible --profile <name>` after a wrong

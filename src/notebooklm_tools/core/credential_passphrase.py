@@ -264,8 +264,8 @@ def ask_passphrase(profile_name: str, attempt: int) -> str:
     if provider is None:
         raise PassphraseRequiredError(
             f"Profile '{profile_name}' is protected by a passphrase, and this process "
-            "has no way to ask for it (no interactive terminal). Run the command in a "
-            "terminal, or use a profile without a passphrase for unattended use."
+            "cannot ask for it (MCP server, or no interactive terminal). Use the nlm CLI "
+            "in a terminal, or a profile without a passphrase for MCP and unattended use."
         )
     passphrase = provider(profile_name, attempt)
     if passphrase is None:
