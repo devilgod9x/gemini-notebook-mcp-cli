@@ -189,7 +189,10 @@ def _check_authentication(verbose: bool) -> bool:
             )
             continue
         if mode == "protected":
-            console.print(f"    {name}: [green]protected[/green]")
+            from notebooklm_tools.services.auth_storage import profile_has_passphrase
+
+            extra = " + passphrase" if profile_has_passphrase(name) else ""
+            console.print(f"    {name}: [green]protected{extra}[/green]")
         else:
             console.print(f"    {name}: plain (file mode)")
             plain_profiles.append(name)

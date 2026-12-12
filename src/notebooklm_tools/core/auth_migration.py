@@ -56,6 +56,12 @@ def get_raw_on_disk_storage_mode(profile_name: str, storage_dir: Path | None = N
                     return str(mode)
         except Exception:
             pass
+    # A passphrase envelope only exists after an explicit opt-in: a missing or
+    # damaged marker must not turn it into a plain-file profile.
+    from notebooklm_tools.core.credential_store import is_passphrase_protected
+
+    if is_passphrase_protected(profile_name, storage_dir=p_dir.parent.parent):
+        return "protected"
     return "file"
 
 
@@ -662,6 +668,8 @@ def migrate_profile_to_file(profile_name: str) -> dict[str, Any]:
         )
 
     store = CredentialStore()
+    # A passphrase profile asks here, before the lock, so typing it never blocks others.
+    store.unlock(profile_name)
 
     from notebooklm_tools.core.credential_store import get_profile_lock
 
@@ -788,7 +796,22 @@ def reconcile_pending_operations(profile_name: str) -> bool:
     if not marker:
         return False
 
-    from notebooklm_tools.core.credential_store import get_profile_lock
+    from notebooklm_tools.core.credential_store import (
+        PassphraseError,
+        get_profile_lock,
+        is_passphrase_protected,
+    )
+
+    # Verifying an interrupted export decrypts the profile: ask for a passphrase
+    # before taking the lock (under the lock the store refuses to prompt).
+    early = read_operation_marker(profile_name)
+    if (
+        early
+        and early.get("operation") == "migrate_to_file"
+        and is_passphrase_protected(profile_name)
+    ):
+        with contextlib.suppress(PassphraseError):
+            CredentialStore().unlock(profile_name)
 
     try:
         with get_profile_lock(profile_name):
@@ -972,6 +995,10 @@ def reconcile_pending_operations(profile_name: str) -> bool:
                     )
                     print(f"Warning: {warn}", file=sys.stderr)
                     logger.warning(warn)
+            elif op == "rekey":
+                # Passphrase change: the credential store decides which envelope
+                # matches the keystore; clearing the marker blindly could hide it.
+                store.recover_pending_rekey(profile_name)
             else:
                 clear_operation_marker(profile_name)
 

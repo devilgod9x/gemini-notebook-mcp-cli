@@ -1466,8 +1466,16 @@ class BaseClient:
         from notebooklm_tools.utils.config import get_config
 
         from .auth_recovery_budget import run_automatic_recovery
+        from .credential_store import is_passphrase_protected
 
         profile_name = self._profile_name or get_config().auth.default_profile
+        if is_passphrase_protected(profile_name):
+            # A passphrase profile keeps no saved browser session to refresh from.
+            logger.info(
+                f"Profile '{profile_name}' has a passphrase: automatic browser refresh is off; "
+                "run 'nlm login' when the session expires."
+            )
+            return False
 
         def recover():
             try:

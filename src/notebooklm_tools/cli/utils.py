@@ -84,6 +84,12 @@ def get_client(profile: str | None = None) -> NotebookLMClient:
     except typer.Exit:
         raise
     except Exception as e:
+        from notebooklm_tools.services.errors import PassphraseError, PassphraseRequiredError
+
+        if isinstance(e, PassphraseError):
+            # Not an expired login: 'nlm login' would not help here.
+            console.print(f"[red]Error:[/red] {e}")
+            raise typer.Exit(3 if isinstance(e, PassphraseRequiredError) else 1) from e
         console.print(f"[yellow]Authentication error:[/yellow] {e}")
         console.print("Please run: [bold]nlm login[/bold]")
         raise typer.Exit(1) from e

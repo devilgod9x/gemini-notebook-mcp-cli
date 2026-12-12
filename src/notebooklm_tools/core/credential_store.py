@@ -30,6 +30,9 @@ MAX_ENVELOPE_SIZE = 1024 * 1024  # 1 MiB bound
 KEY_BYTES = 32  # 256 bits
 NONCE_BYTES = 12  # 96 bits for AES-GCM
 CURRENT_ENVELOPE_VERSION = 1
+PASSPHRASE_ENVELOPE_VERSION = 2  # optional passphrase layer, see credential_passphrase.py
+SUPPORTED_ENVELOPE_VERSIONS = frozenset({CURRENT_ENVELOPE_VERSION, PASSPHRASE_ENVELOPE_VERSION})
+PENDING_ENVELOPE_NAME = "credentials.enc.pending"  # new envelope while the key is being replaced
 LOCK_TIMEOUT_SECONDS = 60.0
 
 
@@ -108,6 +111,35 @@ class StaleRevisionError(CredentialStoreError):
         )
 
 
+class PassphraseError(CredentialStoreError):
+    """Base error for passphrase-protected (envelope v2) profiles.
+
+    Deliberately not a CorruptCiphertextError: callers treat corrupt files as
+    discardable, and a locked or mistyped passphrase must never lead to that.
+    """
+
+
+class PassphraseRequiredError(PassphraseError):
+    """The profile needs a passphrase and this process cannot ask for it (or it was cancelled)."""
+
+
+class WrongPassphraseError(PassphraseError):
+    """The passphrase did not decrypt the credentials (or the file was modified)."""
+
+
+class PassphrasePolicyError(PassphraseError):
+    """The keystore and credentials.enc disagree about the passphrase (possible rollback)."""
+
+
+class _UnlockNeeded(Exception):
+    """Internal: the scrypt output for this envelope is not cached; ask outside the lock."""
+
+    def __init__(self, cache_key: tuple, kdf: Any) -> None:
+        super().__init__("passphrase needed")
+        self.cache_key = cache_key
+        self.kdf = kdf
+
+
 def get_envelope_revision(enc_path: Path) -> str | None:
     """Read the unencrypted revision string from an envelope file without locking or decrypting.
 
@@ -119,7 +151,7 @@ def get_envelope_revision(enc_path: Path) -> str | None:
         content = enc_path.read_text(encoding="utf-8")
         data = json.loads(content)
         if isinstance(data, dict):
-            if data.get("version") != CURRENT_ENVELOPE_VERSION:
+            if data.get("version") not in SUPPORTED_ENVELOPE_VERSIONS:
                 return None
             rev = data.get("revision")
             if isinstance(rev, str) and rev:
@@ -127,6 +159,51 @@ def get_envelope_revision(enc_path: Path) -> str | None:
         return None
     except Exception:
         return None
+
+
+def get_envelope_version(enc_path: Path) -> int | None:
+    """Read the unauthenticated envelope version without locking or decrypting.
+
+    Good for display and for deciding whether to ask for a passphrase; never for
+    security decisions (the keystore value is the policy pin).
+    """
+    if not enc_path.exists() or enc_path.is_symlink():
+        return None
+    try:
+        if enc_path.stat().st_size > MAX_ENVELOPE_SIZE:
+            return None
+        data = json.loads(enc_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    version = data.get("version") if isinstance(data, dict) else None
+    return version if version in SUPPORTED_ENVELOPE_VERSIONS else None
+
+
+def is_passphrase_protected(profile_name: str, storage_dir: Path | None = None) -> bool:
+    """True when the profile's credentials.enc is a passphrase (v2) envelope."""
+    if storage_dir is None:
+        from notebooklm_tools.utils.config import get_storage_dir
+
+        storage_dir = get_storage_dir()
+    enc_path = storage_dir / "profiles" / profile_name / "credentials.enc"
+    return PASSPHRASE_ENVELOPE_VERSION in (
+        get_envelope_version(enc_path),
+        get_envelope_version(enc_path.with_name(PENDING_ENVELOPE_NAME)),
+    )
+
+
+def _replace_with_retry(source: Path, target: Path) -> None:
+    """os.replace, retried briefly on Windows where a reader's open handle blocks it."""
+    import time
+
+    for attempt in range(20):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == 19:
+                raise
+            time.sleep(0.05)
 
 
 @dataclass(frozen=True)
@@ -497,6 +574,15 @@ def get_current_backend_id() -> str:
     return backend_id
 
 
+# Profile locks this thread holds: a passphrase prompt is refused while > 0, so
+# typing a passphrase can never block other processes for the lock timeout.
+_HELD_LOCKS = threading.local()
+
+
+def profile_lock_held() -> bool:
+    return getattr(_HELD_LOCKS, "depth", 0) > 0
+
+
 class ProfileLock:
     """Wrapper around FileLock to ensure typed LockAcquisitionTimeoutError on cross-process timeout."""
 
@@ -508,14 +594,17 @@ class ProfileLock:
         from filelock import Timeout as FileLockTimeout
 
         try:
-            return self._lock.acquire(*args, **kwargs)
+            result = self._lock.acquire(*args, **kwargs)
         except FileLockTimeout as exc:
             raise LockAcquisitionTimeoutError(
                 f"Cannot acquire profile lock for '{self._profile_name}': "
                 "another nlm process is changing this profile's storage; try again."
             ) from exc
+        _HELD_LOCKS.depth = getattr(_HELD_LOCKS, "depth", 0) + 1
+        return result
 
     def release(self, *args: Any, **kwargs: Any) -> Any:
+        _HELD_LOCKS.depth = max(0, getattr(_HELD_LOCKS, "depth", 0) - 1)
         return self._lock.release(*args, **kwargs)
 
     def __enter__(self) -> ProfileLock:
@@ -751,13 +840,99 @@ class CredentialStore:
             return False
 
     def read_credentials(self, profile_name: str) -> dict[str, Any] | None:
-        """Read and decrypt credentials for a protected profile."""
+        """Read and decrypt credentials for a protected profile.
+
+        A passphrase-protected (v2) profile asks the registered passphrase
+        provider at most once per process, never while holding the profile lock.
+        Without a provider it raises PassphraseRequiredError.
+        """
+        return self.read_credentials_with_revision(profile_name)[0]
+
+    def read_credentials_with_revision(
+        self, profile_name: str
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Read credentials plus the revision of the same envelope that was decrypted."""
+        return self._with_unlock(profile_name, lambda: self._read_credentials_once(profile_name))
+
+    def unlock(self, profile_name: str) -> bool:
+        """Ask for the passphrase now, outside any lock, if the profile needs one.
+
+        Callers that are about to take the profile lock (save_profile) call this
+        first so a prompt never holds the lock. Finishes an interrupted passphrase
+        change first, and checks the unlock cache itself (not the payload cache),
+        since that is what a later save needs. Returns True for a v2 profile.
+        """
+        from notebooklm_tools.core import credential_passphrase as pp
+
+        enc_path = self._get_profile_dir(profile_name) / "credentials.enc"
+        if os.path.lexists(enc_path.with_name(PENDING_ENVELOPE_NAME)):
+            self.recover_pending_rekey(profile_name)
+        if get_envelope_version(enc_path) != PASSPHRASE_ENVELOPE_VERSION:
+            return False
+        self._validate_profile(profile_name)
+        identity = get_installation_identity(self._storage_dir, worker=self._worker)
+        try:
+            header = self._load_envelope(enc_path) or {}
+            unlock_key = pp.unlock_cache_key(
+                str(self._storage_dir.resolve()),
+                identity.installation_id,
+                profile_name,
+                pp.parse_key_id(header.get("key_id")),
+                pp.parse_kdf(header.get("kdf")),
+            )
+            if pp.get_unlocked(unlock_key) is not None:
+                return True
+        except CredentialStoreError:
+            pass  # the authenticated read below reports the real problem
+        self._with_unlock(
+            profile_name,
+            lambda: self._read_credentials_locked(profile_name, enc_path, identity),
+        )
+        return True
+
+    def _with_unlock(self, profile_name: str, operation: Callable[[], Any]) -> Any:
+        """Run operation; when it needs a passphrase, ask outside the lock and retry."""
+        from notebooklm_tools.core import credential_passphrase as pp
+
+        attempt = 0
+        while True:
+            try:
+                return operation()
+            except _UnlockNeeded as need:
+                if attempt >= pp.MAX_UNLOCK_ATTEMPTS:
+                    raise PassphraseRequiredError(
+                        f"Could not unlock profile '{profile_name}': its credentials kept changing."
+                    ) from None
+                attempt += 1
+                self._unlock_interactively(profile_name, need, attempt)
+            except WrongPassphraseError:
+                if attempt >= pp.MAX_UNLOCK_ATTEMPTS or pp.get_passphrase_provider() is None:
+                    raise
+                # The reader dropped the bad cache entry; the next try asks again.
+
+    def _unlock_interactively(self, profile_name: str, need: _UnlockNeeded, attempt: int) -> None:
+        from notebooklm_tools.core import credential_passphrase as pp
+
+        with pp._PROMPT_LOCK:
+            if pp.get_unlocked(need.cache_key) is not None:
+                return  # another thread unlocked it meanwhile
+            if profile_lock_held():
+                # Callers unlock before taking the lock; getting here means the
+                # passphrase changed meanwhile (another process). Fail, never block.
+                raise PassphraseRequiredError(
+                    f"Cannot ask for the passphrase of profile '{profile_name}' while its "
+                    "storage is locked (it may have changed meanwhile). Run the command again."
+                )
+            passphrase = pp.ask_passphrase(profile_name, attempt)
+            pp.put_unlocked(need.cache_key, pp.stretch_passphrase(passphrase, need.kdf))
+
+    def _read_credentials_once(self, profile_name: str) -> tuple[dict[str, Any] | None, str | None]:
         self._validate_profile(profile_name)
 
         # Reads must NOT mutate installation identity; if installation.json doesn't exist, no credentials exist
         install_file = self._storage_dir / "installation.json"
         if not install_file.exists():
-            return None
+            return None, None
 
         profile_dir = self._get_profile_dir(profile_name)
         enc_path = profile_dir / "credentials.enc"
@@ -767,11 +942,11 @@ class CredentialStore:
             raise SymlinkPathRejectedError(f"Path '{enc_path}' is a symlink, which is prohibited.")
 
         if not enc_path.exists():
-            return None
+            return None, None
 
         # Check operation marker first: pending or interrupted operation must not serve stale cache
         op_marker = self._read_operation_marker(profile_name)
-        if op_marker is not None:
+        if op_marker is not None or os.path.lexists(profile_dir / PENDING_ENVELOPE_NAME):
             identity = get_installation_identity(self._storage_dir, worker=self._worker)
             return self._read_credentials_locked(profile_name, enc_path, identity)
 
@@ -788,7 +963,7 @@ class CredentialStore:
             with _CACHE_LOCK:
                 cached_payload = _CREDENTIAL_CACHE.get(cache_key)
             if cached_payload is not None:
-                return copy.deepcopy(cached_payload)
+                return copy.deepcopy(cached_payload), revision
 
             # Single-flight cold loads: only 1 in-flight decrypt per (profile, revision)
             with _IN_FLIGHT_LOCK:
@@ -808,14 +983,18 @@ class CredentialStore:
                 with _CACHE_LOCK:
                     cached_payload = _CREDENTIAL_CACHE.get(cache_key)
                 if cached_payload is not None:
-                    return copy.deepcopy(cached_payload)
+                    return copy.deepcopy(cached_payload), revision
 
             try:
-                payload = self._read_credentials_locked(profile_name, enc_path, identity)
-                if payload is not None:
+                payload, read_revision = self._read_credentials_locked(
+                    profile_name, enc_path, identity
+                )
+                if payload is not None and read_revision is not None:
                     with _CACHE_LOCK:
-                        _CREDENTIAL_CACHE[cache_key] = copy.deepcopy(payload)
-                return payload
+                        _CREDENTIAL_CACHE[
+                            (cache_key[0], cache_key[1], cache_key[2], read_revision)
+                        ] = copy.deepcopy(payload)
+                return payload, read_revision
             except BaseException as exc:
                 if not wait:
                     result_box.append(exc)
@@ -830,39 +1009,166 @@ class CredentialStore:
         identity = get_installation_identity(self._storage_dir, worker=self._worker)
         return self._read_credentials_locked(profile_name, enc_path, identity)
 
+    def _load_envelope(self, enc_path: Path) -> dict[str, Any] | None:
+        """Read the raw envelope JSON (None when the file does not exist)."""
+        if not enc_path.exists():
+            return None
+        file_size = enc_path.stat().st_size
+        if file_size > MAX_ENVELOPE_SIZE:
+            raise OversizedCiphertextError(
+                f"Ciphertext envelope exceeds 1 MiB limit ({file_size} bytes)"
+            )
+        try:
+            envelope = json.loads(enc_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+            raise CorruptCiphertextError("Envelope is corrupt or not valid JSON") from exc
+        if not isinstance(envelope, dict):
+            raise CorruptCiphertextError("Envelope must be a JSON object")
+        return envelope
+
+    def _decrypt_envelope(
+        self,
+        profile_name: str,
+        envelope: dict[str, Any],
+        key: Any,
+        identity: InstallationIdentity,
+    ) -> dict[str, Any]:
+        """Authenticate and decrypt an envelope with a parsed keystore key.
+
+        Enforces the passphrase policy: a passphrase key only opens a v2
+        envelope written under the same key_id, and a v1 envelope is refused
+        once the keystore holds a passphrase key (rollback protection).
+        """
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        from notebooklm_tools.core import credential_passphrase as pp
+
+        version = envelope.get("version")
+        if version not in SUPPORTED_ENVELOPE_VERSIONS:
+            raise UnsupportedVersionError(f"Unsupported envelope version: {version}")
+
+        revision = envelope.get("revision")
+        nonce_b64 = envelope.get("nonce")
+        ciphertext_b64 = envelope.get("ciphertext")
+        if not revision or not nonce_b64 or not ciphertext_b64:
+            raise CorruptCiphertextError(
+                "Missing required envelope fields (revision, nonce, ciphertext)"
+            )
+
+        unlock_key = None
+        if version == CURRENT_ENVELOPE_VERSION:
+            if key.requires_passphrase:
+                raise PassphrasePolicyError(
+                    f"Profile '{profile_name}' requires a passphrase, but its credentials.enc "
+                    "is an older file without one (it may have been copied back from a backup). "
+                    "Refusing to use it."
+                )
+            aes_key = key.raw
+            aad = f"{version}:{revision}:{identity.installation_id}:{profile_name}".encode()
+        else:
+            if set(envelope) != pp.V2_ENVELOPE_FIELDS or not isinstance(revision, str):
+                raise PassphrasePolicyError("Passphrase envelope has unexpected or missing fields")
+            if not key.requires_passphrase:
+                raise PassphrasePolicyError(
+                    f"credentials.enc of profile '{profile_name}' needs a passphrase, but the "
+                    "OS keystore holds a key for a profile without one."
+                )
+            kdf = pp.parse_kdf(envelope["kdf"])
+            key_id = pp.parse_key_id(envelope["key_id"])
+            if key_id != key.key_id:
+                raise PassphrasePolicyError(
+                    f"credentials.enc of profile '{profile_name}' was written with a key that "
+                    "is no longer current (the passphrase was changed). Refusing to use it."
+                )
+            # Malformed fields are corruption: report it before asking for a passphrase.
+            nonce, ciphertext = self._v2_nonce_and_ciphertext(envelope)
+            unlock_key = pp.unlock_cache_key(
+                str(self._storage_dir.resolve()),
+                identity.installation_id,
+                profile_name,
+                key_id,
+                kdf,
+            )
+            stretched = pp.get_unlocked(unlock_key)
+            if stretched is None:
+                raise _UnlockNeeded(unlock_key, kdf)
+            aes_key = pp.derive_v2_key(
+                key.raw, stretched, identity.installation_id, profile_name, key_id
+            )
+            aad = pp.v2_aad(revision, identity.installation_id, profile_name, key_id, kdf)
+
+        if unlock_key is None:  # v1 keeps its historical, lenient decoding
+            try:
+                nonce = base64.b64decode(nonce_b64)
+                ciphertext = base64.b64decode(ciphertext_b64)
+            except Exception as exc:
+                raise CorruptCiphertextError("Base64 decoding failed for envelope fields") from exc
+
+        from cryptography.exceptions import InvalidTag
+
+        try:
+            decrypted = AESGCM(aes_key).decrypt(nonce, ciphertext, aad)
+        except InvalidTag as exc:
+            if unlock_key is not None:
+                pp.forget_unlocked(key=unlock_key)
+                raise WrongPassphraseError(
+                    f"Wrong passphrase for profile '{profile_name}', or its credentials.enc "
+                    "was modified."
+                ) from exc
+            raise CorruptCiphertextError(
+                "Ciphertext envelope failed authentication or decryption"
+            ) from exc
+        except Exception as exc:
+            raise CorruptCiphertextError(
+                "Ciphertext envelope failed authentication or decryption"
+            ) from exc
+
+        try:
+            payload = json.loads(decrypted.decode("utf-8"))
+        except Exception as exc:
+            raise CorruptCiphertextError("Decrypted payload is not valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise CorruptCiphertextError("Decrypted payload must be a JSON object")
+        return payload
+
+    @staticmethod
+    def _v2_nonce_and_ciphertext(envelope: dict[str, Any]) -> tuple[bytes, bytes]:
+        """Strictly decode a v2 envelope's nonce (12 bytes) and ciphertext (>= tag size)."""
+        nonce_b64 = envelope.get("nonce")
+        ciphertext_b64 = envelope.get("ciphertext")
+        try:
+            if not (isinstance(nonce_b64, str) and isinstance(ciphertext_b64, str)):
+                raise ValueError("nonce and ciphertext must be strings")
+            nonce = base64.b64decode(nonce_b64, validate=True)
+            ciphertext = base64.b64decode(ciphertext_b64, validate=True)
+        except Exception as exc:
+            raise CorruptCiphertextError("Base64 decoding failed for envelope fields") from exc
+        if len(nonce) != NONCE_BYTES or len(ciphertext) < 16:
+            raise CorruptCiphertextError("Envelope nonce or ciphertext has the wrong length")
+        return nonce, ciphertext
+
     def _read_credentials_locked(
         self, profile_name: str, enc_path: Path, identity: InstallationIdentity
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any] | None, str | None]:
         """Perform locked decryption of credentials.enc."""
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
         from filelock import Timeout as FileLockTimeout
+
+        from notebooklm_tools.core import credential_passphrase as pp
 
         try:
             with self._get_profile_lock(profile_name):
-                file_size = enc_path.stat().st_size
-                if file_size > MAX_ENVELOPE_SIZE:
-                    raise OversizedCiphertextError(
-                        f"Ciphertext envelope exceeds 1 MiB limit ({file_size} bytes)"
-                    )
+                self._recover_pending_rekey(profile_name, enc_path, identity)
+                if not enc_path.exists():
+                    return None, None
 
-                try:
-                    raw_text = enc_path.read_text(encoding="utf-8")
-                    envelope = json.loads(raw_text)
-                except (json.JSONDecodeError, OSError) as exc:
-                    raise CorruptCiphertextError("Envelope is corrupt or not valid JSON") from exc
-
-                if not isinstance(envelope, dict):
-                    raise CorruptCiphertextError("Envelope must be a JSON object")
-
+                envelope = self._load_envelope(enc_path)
+                assert envelope is not None
                 version = envelope.get("version")
-                if version != CURRENT_ENVELOPE_VERSION:
+                if version not in SUPPORTED_ENVELOPE_VERSIONS:
                     raise UnsupportedVersionError(f"Unsupported envelope version: {version}")
 
                 revision = envelope.get("revision")
-                nonce_b64 = envelope.get("nonce")
-                ciphertext_b64 = envelope.get("ciphertext")
-
-                if not revision or not nonce_b64 or not ciphertext_b64:
+                if not revision or not envelope.get("nonce") or not envelope.get("ciphertext"):
                     raise CorruptCiphertextError(
                         "Missing required envelope fields (revision, nonce, ciphertext)"
                     )
@@ -878,60 +1184,142 @@ class CredentialStore:
                             with contextlib.suppress(OSError):
                                 enc_path.unlink()
                         self._clear_operation_marker(profile_name)
-                        return None
+                        return None, None
                     raise MissingKeyError(
                         f"Encryption key for profile '{profile_name}' is missing from the OS keystore."
                     )
 
-                try:
-                    key_bytes = base64.b64decode(key_b64)
-                except Exception as exc:
-                    raise CorruptCiphertextError("Invalid base64 key in keystore") from exc
-
-                if len(key_bytes) != KEY_BYTES:
-                    raise CorruptCiphertextError("Invalid key length in keystore")
-
-                try:
-                    nonce = base64.b64decode(nonce_b64)
-                    ciphertext = base64.b64decode(ciphertext_b64)
-                except Exception as exc:
-                    raise CorruptCiphertextError(
-                        "Base64 decoding failed for envelope fields"
-                    ) from exc
-
-                aad = f"{version}:{revision}:{identity.installation_id}:{profile_name}".encode()
-                aesgcm = AESGCM(key_bytes)
-                try:
-                    decrypted = aesgcm.decrypt(nonce, ciphertext, aad)
-                except Exception as exc:
-                    raise CorruptCiphertextError(
-                        "Ciphertext envelope failed authentication or decryption"
-                    ) from exc
-
-                try:
-                    payload = json.loads(decrypted.decode("utf-8"))
-                except Exception as exc:
-                    raise CorruptCiphertextError("Decrypted payload is not valid JSON") from exc
-
-                if not isinstance(payload, dict):
-                    raise CorruptCiphertextError("Decrypted payload must be a JSON object")
-
-                return payload
+                key = pp.parse_keystore_value(key_b64)
+                payload = self._decrypt_envelope(profile_name, envelope, key, identity)
+                return payload, revision if isinstance(revision, str) else None
         except FileLockTimeout as exc:
             raise LockAcquisitionTimeoutError(
                 f"Timed out acquiring lock for profile '{profile_name}' after {LOCK_TIMEOUT_SECONDS}s"
             ) from exc
 
-    def write_credentials(self, profile_name: str, payload: dict[str, Any]) -> None:
-        """Encrypt and atomically store credentials for a protected profile."""
-        self._validate_profile(profile_name)
-        identity = get_installation_identity(self._storage_dir, worker=self._worker)
+    def _build_envelope(
+        self,
+        profile_name: str,
+        payload: dict[str, Any],
+        identity: InstallationIdentity,
+        raw_key: bytes,
+        passphrase_parts: tuple[bytes, str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Encrypt payload into a fresh envelope (new revision and nonce).
+
+        passphrase_parts = (stretched, key_id, kdf) builds a v2 envelope.
+        """
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        from notebooklm_tools.core import credential_passphrase as pp
+
+        nonce = secrets.token_bytes(NONCE_BYTES)
+        revision = secrets.token_hex(16)
+        payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode(
+            "utf-8"
+        )
+        if passphrase_parts is None:
+            version = CURRENT_ENVELOPE_VERSION
+            aad = f"{version}:{revision}:{identity.installation_id}:{profile_name}".encode()
+            ciphertext = AESGCM(raw_key).encrypt(nonce, payload_bytes, aad)
+            return {
+                "version": version,
+                "revision": revision,
+                "nonce": base64.b64encode(nonce).decode("ascii"),
+                "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+            }
+        stretched, key_id, kdf = passphrase_parts
+        aes_key = pp.derive_v2_key(
+            raw_key, stretched, identity.installation_id, profile_name, key_id
+        )
+        aad = pp.v2_aad(revision, identity.installation_id, profile_name, key_id, kdf)
+        ciphertext = AESGCM(aes_key).encrypt(nonce, payload_bytes, aad)
+        return {
+            "version": PASSPHRASE_ENVELOPE_VERSION,
+            "revision": revision,
+            "key_id": key_id,
+            "kdf": kdf.to_json(),
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+        }
+
+    def _write_envelope_file(
+        self,
+        profile_dir: Path,
+        target: Path,
+        envelope: dict[str, Any],
+        strict_sync: bool = False,
+    ) -> None:
+        """Atomically write an envelope to target (temp file, fsync, replace, fsync dir)."""
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        tmp_file = profile_dir / f"credentials.enc.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+        # Exact bytes, binary mode: text mode would turn LF into CRLF on Windows and
+        # make the file on disk bigger than what was checked.
+        content = (json.dumps(envelope, indent=2) + "\n").encode("utf-8")
+        if len(content) > MAX_ENVELOPE_SIZE:
+            # Readers refuse anything larger, so never write (or rotate a key for) it.
+            raise OversizedCiphertextError(
+                f"Ciphertext envelope would exceed the 1 MiB limit ({len(content)} bytes)"
+            )
+        try:
+            with open(tmp_file, "wb") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+
+            if os.name == "posix":
+                os.chmod(tmp_file, 0o600)
+
+            _replace_with_retry(tmp_file, target)
+            self._fsync_dir(profile_dir, strict=strict_sync)
+        finally:
+            if tmp_file.exists():
+                with contextlib.suppress(OSError):
+                    tmp_file.unlink()
+
+    @staticmethod
+    def _fsync_dir(directory: Path, strict: bool = False) -> None:
+        """fsync a directory where supported.
+
+        strict (POSIX only) makes a failure fatal: used before a key rotation, where
+        losing the staged directory entry would leave nothing the new key can open.
+        Windows cannot open directories for fsync; NTFS journals the rename.
+        """
+        try:
+            dir_flags = os.O_RDONLY
+            if hasattr(os, "O_DIRECTORY"):
+                dir_flags |= os.O_DIRECTORY
+            dir_fd = os.open(str(directory), dir_flags)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            if strict and os.name == "posix":
+                raise
+
+    def _check_canonical_root(self, identity: InstallationIdentity) -> None:
         current_root = str(self._storage_dir.resolve())
         if identity.canonical_root != current_root:
             raise InstallationPathMismatchError(
                 f"Installation directory mismatch: canonical root is '{identity.canonical_root}', "
                 f"but current root is '{current_root}'. Run 'nlm auth storage relocate' if this was an intentional move."
             )
+
+    def write_credentials(self, profile_name: str, payload: dict[str, Any]) -> None:
+        """Encrypt and atomically store credentials for a protected profile.
+
+        A passphrase profile keeps its key, salt and key_id; the current
+        passphrase is verified against the existing envelope before writing.
+        """
+        self._with_unlock(profile_name, lambda: self._write_credentials_once(profile_name, payload))
+
+    def _write_credentials_once(self, profile_name: str, payload: dict[str, Any]) -> None:
+        from notebooklm_tools.core import credential_passphrase as pp
+
+        self._validate_profile(profile_name)
+        identity = get_installation_identity(self._storage_dir, worker=self._worker)
+        self._check_canonical_root(identity)
         profile_dir = self._get_profile_dir(profile_name)
         enc_path = profile_dir / "credentials.enc"
 
@@ -940,11 +1328,11 @@ class CredentialStore:
         if enc_path.exists():
             self._check_symlink(enc_path)
 
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
         from filelock import Timeout as FileLockTimeout
 
         try:
             with self._get_profile_lock(profile_name):
+                self._recover_pending_rekey(profile_name, enc_path, identity)
                 account_id = f"{identity.installation_id}:{profile_name}"
 
                 # Write operation marker: preparing
@@ -972,69 +1360,30 @@ class CredentialStore:
                     )
 
                 if created:
-                    raw_key = candidate_raw_key
+                    key = pp.KeystoreKey(raw=candidate_raw_key, key_id=None)
                 else:
-                    try:
-                        raw_key = base64.b64decode(key_b64)
-                    except Exception as exc:
-                        raise CorruptCiphertextError("Invalid base64 key in keystore") from exc
+                    key = pp.parse_keystore_value(key_b64)
 
-                    if len(raw_key) != KEY_BYTES:
-                        raise CorruptCiphertextError("Key in keystore is not 32 bytes")
+                try:
+                    passphrase_parts = self._passphrase_parts_for_write(
+                        profile_name, enc_path, key, identity
+                    )
+                except (PassphraseError, _UnlockNeeded, CorruptCiphertextError):
+                    # Nothing was written: do not leave an "unfinished operation" behind.
+                    self._clear_operation_marker(profile_name)
+                    raise
 
-                nonce = secrets.token_bytes(NONCE_BYTES)
-                revision = secrets.token_hex(16)
-                version = CURRENT_ENVELOPE_VERSION
-                aad = f"{version}:{revision}:{identity.installation_id}:{profile_name}".encode()
-                payload_bytes = json.dumps(
-                    payload, separators=(",", ":"), ensure_ascii=False
-                ).encode("utf-8")
-
-                aesgcm = AESGCM(raw_key)
-                ciphertext = aesgcm.encrypt(nonce, payload_bytes, aad)
-
-                envelope = {
-                    "version": version,
-                    "revision": revision,
-                    "nonce": base64.b64encode(nonce).decode("ascii"),
-                    "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
-                }
+                envelope = self._build_envelope(
+                    profile_name, payload, identity, key.raw, passphrase_parts
+                )
+                revision = envelope["revision"]
 
                 # Update marker to committed before file replacement
                 self._write_operation_marker(
                     profile_name, operation="write", phase="committed", expected_revision=revision
                 )
 
-                profile_dir.mkdir(parents=True, exist_ok=True)
-                tmp_file = profile_dir / f"credentials.enc.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-                try:
-                    content = json.dumps(envelope, indent=2) + "\n"
-                    with open(tmp_file, "w", encoding="utf-8") as f:
-                        f.write(content)
-                        f.flush()
-                        os.fsync(f.fileno())
-
-                    if os.name == "posix":
-                        os.chmod(tmp_file, 0o600)
-
-                    os.replace(tmp_file, enc_path)
-
-                    # fsync parent directory where supported
-                    try:
-                        dir_flags = os.O_RDONLY
-                        if hasattr(os, "O_DIRECTORY"):
-                            dir_flags |= os.O_DIRECTORY
-                        dir_fd = os.open(str(profile_dir), dir_flags)
-                        try:
-                            os.fsync(dir_fd)
-                        finally:
-                            os.close(dir_fd)
-                    except OSError:
-                        pass
-                finally:
-                    if tmp_file.exists():
-                        with contextlib.suppress(OSError):
-                            tmp_file.unlink()
+                self._write_envelope_file(profile_dir, enc_path, envelope)
 
                 # Clear operation marker upon successful commit
                 self._clear_operation_marker(profile_name)
@@ -1045,6 +1394,295 @@ class CredentialStore:
             raise LockAcquisitionTimeoutError(
                 f"Timed out acquiring lock for profile '{profile_name}' after {LOCK_TIMEOUT_SECONDS}s"
             ) from exc
+
+    def _passphrase_parts_for_write(
+        self, profile_name: str, enc_path: Path, key: Any, identity: InstallationIdentity
+    ) -> tuple[bytes, str, Any] | None:
+        """Decide v1 or v2 for a save, failing closed on any mismatch (called under the lock)."""
+        from notebooklm_tools.core import credential_passphrase as pp
+
+        if not key.requires_passphrase:
+            if get_envelope_version(enc_path) == PASSPHRASE_ENVELOPE_VERSION:
+                raise PassphrasePolicyError(
+                    f"credentials.enc of profile '{profile_name}' needs a passphrase, but the "
+                    "OS keystore holds a key for a profile without one. Refusing to overwrite it."
+                )
+            return None
+
+        existing = self._load_envelope(enc_path)
+        if existing is None:
+            raise PassphrasePolicyError(
+                f"Profile '{profile_name}' requires a passphrase but its credentials.enc is "
+                f"missing. Delete the profile (nlm login profile delete {profile_name}) and "
+                "log in again."
+            )
+        if existing.get("version") != PASSPHRASE_ENVELOPE_VERSION:
+            raise PassphrasePolicyError(
+                f"Profile '{profile_name}' requires a passphrase, but its credentials.enc is an "
+                "older file without one. Refusing to overwrite it."
+            )
+        # Verifies the cached passphrase and the key_id before anything is replaced:
+        # a mistyped passphrase must not silently become the new one.
+        self._decrypt_envelope(profile_name, existing, key, identity)
+        kdf = pp.parse_kdf(existing["kdf"])
+        unlock_key = pp.unlock_cache_key(
+            str(self._storage_dir.resolve()),
+            identity.installation_id,
+            profile_name,
+            key.key_id,
+            kdf,
+        )
+        stretched = pp.get_unlocked(unlock_key)
+        if stretched is None:  # evicted concurrently
+            raise _UnlockNeeded(unlock_key, kdf)
+        return stretched, key.key_id, kdf
+
+    def set_passphrase(self, profile_name: str, new_passphrase: str | None) -> None:
+        """Add, change (new_passphrase given) or remove (None) the passphrase of a protected profile.
+
+        Decrypts with the current key (asking for the current passphrase if
+        there is one), then re-encrypts under a brand-new keystore key, so a
+        credentials.enc written before the change can no longer be decrypted.
+        Crash-safe: the new envelope is staged as credentials.enc.pending and a
+        later read keeps whichever envelope matches the keystore.
+        """
+        from notebooklm_tools.core import credential_passphrase as pp
+
+        self._validate_profile(profile_name)
+        if new_passphrase is not None:
+            pp.check_new_passphrase(new_passphrase)
+        identity = get_installation_identity(self._storage_dir, worker=self._worker)
+        self._check_canonical_root(identity)
+        profile_dir = self._get_profile_dir(profile_name)
+        enc_path = profile_dir / "credentials.enc"
+        pending = profile_dir / PENDING_ENVELOPE_NAME
+        self._check_symlink(profile_dir)
+        self._check_symlink(enc_path)
+
+        # Authenticated read from disk and keystore, never from the in-memory cache.
+        clear_credential_cache()
+        payload, revision = self.read_credentials_with_revision(profile_name)
+        if payload is None or revision is None:
+            raise CredentialStoreError(
+                f"Profile '{profile_name}' has no protected credentials to re-encrypt."
+            )
+
+        # Slow part (scrypt) outside the lock.
+        new_raw = secrets.token_bytes(KEY_BYTES)
+        passphrase_parts = None
+        unlock_key = None
+        if new_passphrase is not None:
+            kdf = pp.new_kdf_params()
+            key_id = pp.new_key_id()
+            stretched = pp.stretch_passphrase(new_passphrase, kdf)
+            passphrase_parts = (stretched, key_id, kdf)
+            unlock_key = pp.unlock_cache_key(
+                str(self._storage_dir.resolve()),
+                identity.installation_id,
+                profile_name,
+                key_id,
+                kdf,
+            )
+        new_value = pp.format_keystore_value(
+            new_raw, passphrase_parts[1] if passphrase_parts else None
+        )
+
+        from filelock import Timeout as FileLockTimeout
+
+        try:
+            with self._get_profile_lock(profile_name):
+                self._recover_pending_rekey(profile_name, enc_path, identity)
+                current = get_envelope_revision(enc_path)
+                if current != revision:
+                    raise StaleRevisionError(profile_name, revision, current)
+
+                account_id = f"{identity.installation_id}:{profile_name}"
+                try:
+                    self._rekey_locked(
+                        profile_name,
+                        profile_dir,
+                        enc_path,
+                        pending,
+                        account_id,
+                        identity,
+                        payload,
+                        revision,
+                        new_raw,
+                        new_value,
+                        passphrase_parts,
+                    )
+                except BaseException:
+                    # Settle at once whichever envelope matches the keystore now, so a
+                    # failed change leaves no pending file or marker behind.
+                    with contextlib.suppress(Exception):
+                        self._recover_pending_rekey(profile_name, enc_path, identity)
+                    raise
+                if passphrase_parts is not None and unlock_key is not None:
+                    pp.put_unlocked(unlock_key, passphrase_parts[0])
+        except FileLockTimeout as exc:
+            raise LockAcquisitionTimeoutError(
+                f"Timed out acquiring lock for profile '{profile_name}' after {LOCK_TIMEOUT_SECONDS}s"
+            ) from exc
+
+    def _rekey_locked(
+        self,
+        profile_name: str,
+        profile_dir: Path,
+        enc_path: Path,
+        pending: Path,
+        account_id: str,
+        identity: InstallationIdentity,
+        payload: dict[str, Any],
+        revision: str,
+        new_raw: bytes,
+        new_value: str,
+        passphrase_parts: tuple[bytes, str, Any] | None,
+    ) -> None:
+        """The staged key replacement of set_passphrase (called under the profile lock)."""
+        from notebooklm_tools.core import credential_passphrase as pp
+
+        try:
+            self._write_operation_marker(
+                profile_name, operation="rekey", phase="preparing", expected_revision=revision
+            )
+            envelope = self._build_envelope(
+                profile_name, payload, identity, new_raw, passphrase_parts
+            )
+            self._write_envelope_file(profile_dir, pending, envelope, strict_sync=True)
+
+            # From here on only the pending envelope matches the keystore.
+            self._worker.set_password(self._service_name, account_id, new_value)
+            if self._worker.get_password(self._service_name, account_id) != new_value:
+                raise BackendUnavailableError(
+                    "Failed to verify the new key in the OS keystore; run any nlm "
+                    "command to finish or roll back the change."
+                )
+            self._write_operation_marker(
+                profile_name,
+                operation="rekey",
+                phase="key_committed",
+                expected_revision=envelope["revision"],
+            )
+            _replace_with_retry(pending, enc_path)
+            self._fsync_dir(profile_dir)
+            self._clear_operation_marker(profile_name)
+        finally:
+            # Whatever happened, nothing cached under the old key may be served.
+            clear_credential_cache()
+            pp.forget_unlocked(profile_name)
+
+    def recover_pending_rekey(self, profile_name: str) -> None:
+        """Finish or roll back an interrupted passphrase change (used by startup reconcile)."""
+        from filelock import Timeout as FileLockTimeout
+
+        self._validate_profile(profile_name)
+        profile_dir = self._get_profile_dir(profile_name)
+        self._check_symlink(profile_dir)
+        identity = get_installation_identity(self._storage_dir, worker=self._worker)
+        enc_path = profile_dir / "credentials.enc"
+        try:
+            with self._get_profile_lock(profile_name):
+                self._recover_pending_rekey(profile_name, enc_path, identity)
+        except FileLockTimeout as exc:
+            raise LockAcquisitionTimeoutError(
+                f"Timed out acquiring lock for profile '{profile_name}' after {LOCK_TIMEOUT_SECONDS}s"
+            ) from exc
+
+    def _envelope_matches_key(
+        self, profile_name: str, envelope: dict[str, Any] | None, key: Any, identity: Any
+    ) -> bool:
+        """True when envelope was written under this keystore key (never asks a passphrase)."""
+        if envelope is None or key is None:
+            return False
+        from notebooklm_tools.core import credential_passphrase as pp
+
+        version = envelope.get("version")
+        if version == PASSPHRASE_ENVELOPE_VERSION:
+            if not key.requires_passphrase or set(envelope) != pp.V2_ENVELOPE_FIELDS:
+                return False
+            try:
+                pp.parse_kdf(envelope["kdf"])
+                self._v2_nonce_and_ciphertext(envelope)
+                return pp.parse_key_id(envelope["key_id"]) == key.key_id
+            except CredentialStoreError:
+                return False
+        if version == CURRENT_ENVELOPE_VERSION and not key.requires_passphrase:
+            try:
+                self._decrypt_envelope(profile_name, envelope, key, identity)
+                return True
+            except CredentialStoreError:
+                return False
+        return False
+
+    def _recover_pending_rekey(
+        self, profile_name: str, enc_path: Path, identity: InstallationIdentity
+    ) -> None:
+        """Finish or roll back an interrupted set_passphrase (call under the profile lock).
+
+        The live file is kept when it already matches the key now in the keystore;
+        otherwise the pending envelope is kept when it matches. A keystore or read
+        error propagates and leaves both files alone: either may be the only copy
+        the current key can open.
+        """
+        from notebooklm_tools.core import credential_passphrase as pp
+
+        pending = enc_path.with_name(PENDING_ENVELOPE_NAME)
+        if not os.path.lexists(pending):
+            # Crash before staging or after the final replace: only the marker is left.
+            marker = self._read_operation_marker(profile_name)
+            if marker and marker.get("operation") == "rekey":
+                self._clear_operation_marker(profile_name)
+            return
+        if pending.is_symlink():
+            pending.unlink()
+        else:
+            account_id = f"{identity.installation_id}:{profile_name}"
+            value = self._worker.get_password(self._service_name, account_id)
+            key = pp.parse_keystore_value(value) if value is not None else None
+            pending_env = self._load_envelope_for_recovery(pending)
+            live_env = self._load_envelope_for_recovery(enc_path)
+            live_ok = self._envelope_matches_key(profile_name, live_env, key, identity)
+            pending_ok = self._envelope_matches_key(profile_name, pending_env, key, identity)
+            if live_ok and pending_ok:
+                # Never happens in a normal change (each one gets a new key_id); without
+                # the passphrase we cannot tell which copy is intact, so keep both.
+                raise CredentialStoreError(
+                    f"Profile '{profile_name}': both credentials.enc and "
+                    f"{PENDING_ENVELOPE_NAME} claim the current key. Both were kept."
+                )
+            if live_ok:
+                pending.unlink()
+            elif pending_ok:
+                _replace_with_retry(pending, enc_path)
+                self._fsync_dir(enc_path.parent)
+            elif pending_env is None:
+                pending.unlink()  # unreadable JSON cannot be anyone's only copy
+            else:
+                # Neither file matches the keystore: keep both for manual recovery.
+                raise CredentialStoreError(
+                    f"Interrupted passphrase change for profile '{profile_name}': neither "
+                    f"credentials.enc nor {PENDING_ENVELOPE_NAME} matches the OS keystore key."
+                )
+        marker = self._read_operation_marker(profile_name)
+        if marker and marker.get("operation") == "rekey":
+            self._clear_operation_marker(profile_name)
+        clear_credential_cache()
+        pp.forget_unlocked(profile_name)
+
+    def _load_envelope_for_recovery(self, path: Path) -> dict[str, Any] | None:
+        """Envelope JSON, None if missing or not valid JSON; I/O errors propagate."""
+        if not path.exists():
+            return None
+        raw = path.read_bytes()  # OSError propagates: a transient error is not corruption
+        if len(raw) > MAX_ENVELOPE_SIZE:
+            raise OversizedCiphertextError(
+                f"{path.name} exceeds the 1 MiB limit; kept for manual recovery"
+            )
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
 
     def delete_credentials(self, profile_name: str) -> None:
         """Delete credentials and encryption key for a protected profile."""
@@ -1070,9 +1708,16 @@ class CredentialStore:
 
                 if enc_path.exists():
                     enc_path.unlink()
+                pending = profile_dir / PENDING_ENVELOPE_NAME
+                if os.path.lexists(pending):
+                    pending.unlink()
 
                 self._write_operation_marker(profile_name, operation="delete", phase="cleanup")
                 self._clear_operation_marker(profile_name)
+
+                from notebooklm_tools.core.credential_passphrase import forget_unlocked
+
+                forget_unlocked(profile_name)
 
                 # Clear in-memory revision cache for this profile
                 with _CACHE_LOCK:

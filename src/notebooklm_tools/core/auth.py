@@ -278,6 +278,16 @@ def save_tokens_to_cache(
     default_profile = get_base_default_profile()
     target_profile = profile_name or get_config().auth.default_profile
 
+    # Ask for a passphrase before taking the lock (save_profile would otherwise
+    # prompt while this function holds it).
+    target_dir = get_profile_dir(target_profile, create=False)
+    if (target_dir / "credentials.enc").exists() or (
+        target_dir / "credentials.enc.pending"
+    ).exists():
+        from notebooklm_tools.core.credential_store import CredentialStore
+
+        CredentialStore().unlock(target_profile)
+
     with get_profile_lock(target_profile):
         disk_mode = get_raw_on_disk_storage_mode(target_profile)
         # File-mode profiles have no encrypted envelope revision. Compare the
@@ -628,14 +638,11 @@ class AuthManager:
             store = CredentialStore()
             # If read_credentials raises a store error (e.g. BackendUnavailableError, MissingKeyError),
             # let it propagate so callers distinguish missing key, locked backend, corrupt ciphertext.
-            payload = store.read_credentials(self.profile_name)
+            # Payload and revision come from the same envelope read, so a concurrent
+            # replacement cannot pair old cookies with a newer revision.
+            payload, rev = store.read_credentials_with_revision(self.profile_name)
             if payload is None:
                 raise ProfileNotFoundError(self.profile_name)
-
-            from notebooklm_tools.core.credential_store import get_envelope_revision
-
-            enc_path = self.profile_dir / "credentials.enc"
-            rev = get_envelope_revision(enc_path) if enc_path.exists() else None
 
             self._profile = Profile(
                 name=self.profile_name,
@@ -733,12 +740,22 @@ class AuthManager:
         from notebooklm_tools.core.auth_migration import get_raw_on_disk_storage_mode
         from notebooklm_tools.core.credential_store import (
             CredentialStore,
+            PassphraseError,
+            PassphrasePolicyError,
             StaleRevisionError,
             get_envelope_revision,
             get_profile_lock,
+            is_passphrase_protected,
         )
         from notebooklm_tools.core.exceptions import AccountMismatchError, AuthenticationError
         from notebooklm_tools.utils.config import safe_mkdir
+
+        # A passphrase profile asks for its passphrase here, before the profile
+        # lock is taken, so a prompt never blocks other processes.
+        if (self.profile_dir / "credentials.enc").exists() or (
+            self.profile_dir / "credentials.enc.pending"
+        ).exists():
+            CredentialStore().unlock(self.profile_name)
 
         with get_profile_lock(self.profile_name):
             # Guard: check for account mismatch before overwriting
@@ -777,6 +794,12 @@ class AuthManager:
 
             # Check raw mode strictly UNDER THE LOCK
             mode = get_raw_on_disk_storage_mode(self.profile_name)
+            if mode != "protected" and is_passphrase_protected(self.profile_name):
+                raise PassphrasePolicyError(
+                    f"Profile '{self.profile_name}' has passphrase-protected credentials but its "
+                    "storage-mode marker says 'file'. Refusing to write plain cookies; check "
+                    f"'nlm auth storage status --profile {self.profile_name}'."
+                )
 
             if mode == "protected":
                 # Strip secrets from preserved metadata
@@ -803,6 +826,9 @@ class AuthManager:
                             and (existing_payload.get("session_id") or "") == (session_id or "")
                         ):
                             should_write_ciphertext = False
+                    except PassphraseError:
+                        # Locked, wrong passphrase or a rollback: never fall through to a write.
+                        raise
                     except Exception:
                         should_write_ciphertext = True
 

@@ -508,6 +508,7 @@ def login_callback(
     from notebooklm_tools.services.errors import (
         AccountMismatchError,
         ClientAuthenticationError,
+        CredentialStoreError,
         NLMError,
     )
     from notebooklm_tools.utils.auth_browser import extract_cookies_via_browser, select_auth_backend
@@ -522,6 +523,11 @@ def login_callback(
         profile = get_config().auth.default_profile
 
     auth = AuthManager(profile)
+
+    # A passphrase profile is unlocked before any browser opens: a wrong or missing
+    # passphrase must not leave a fresh signed-in browser folder behind.
+    if not check:
+        _unlock_passphrase_profile_or_exit(profile)
 
     # Show which profile is being authenticated
     if not check and ctx.invoked_subcommand is None:
@@ -601,6 +607,7 @@ def login_callback(
         except (NLMError, ClientAuthenticationError):
             pass
 
+    login_ok = False
     try:
         from notebooklm_tools.utils.cdp import (
             extract_cookies_via_cdp,
@@ -853,6 +860,8 @@ def login_callback(
         if email:
             console.print(f"  Account: {email}")
         console.print(f"  Credentials saved to: {auth.profile_dir}")
+        login_ok = True
+        _forget_browser_if_passphrase(profile)
         _announce_protected(choice)
         if not choice.is_new:
             _maybe_prompt_protect_mode(profile)
@@ -929,6 +938,8 @@ def login_callback(
                 if email:
                     console.print(f"  Account: {email}")
                 console.print(f"  Credentials saved to: {auth.profile_dir}")
+                login_ok = True
+                _forget_browser_if_passphrase(profile)
                 _announce_protected(choice)
                 if not choice.is_new:
                     _maybe_prompt_protect_mode(profile)
@@ -943,14 +954,30 @@ def login_callback(
             raise typer.Exit(1) from e
     except NLMError as e:
         _close_login_chrome()
+        _forget_browser_if_passphrase(profile)
         console.print(f"\n[red]Error:[/red] {e.message}")
         if e.hint:
             console.print(f"\n[dim]Hint: {e.hint}[/dim]")
         raise typer.Exit(1) from e
+    except CredentialStoreError as e:
+        _close_login_chrome()
+        _forget_browser_if_passphrase(profile)
+        console.print(f"\n[red]Error:[/red] {e}")
+        raise typer.Exit(1) from e
     except KeyboardInterrupt:
         _close_login_chrome()
+        _forget_browser_if_passphrase(profile)
         console.print("\n[yellow]Login cancelled.[/yellow]")
         raise typer.Exit(130) from None
+    finally:
+        # Any other way out (typer.Exit in a retry path, an unexpected error) must not
+        # leave a signed-in browser folder next to a passphrase profile either.
+        if not login_ok:
+            from notebooklm_tools.services.auth_storage import profile_has_passphrase
+
+            if profile_has_passphrase(profile):
+                _close_login_chrome()
+                _forget_browser_if_passphrase(profile)
 
 
 @profile_app.command("list")
@@ -965,8 +992,15 @@ def profile_list() -> None:
         console.print("\nRun 'nlm login' to create a profile.")
         return
 
+    from notebooklm_tools.services.auth_storage import get_profile_email, profile_has_passphrase
+
     console.print("[bold]Available profiles:[/bold]")
     for name in profiles:
+        if profile_has_passphrase(name):
+            # Listing must not ask for every passphrase: the email is non-secret metadata.
+            email = get_profile_email(name) or "Unknown"
+            console.print(f"  [cyan]{name}[/cyan]: {email} [dim](passphrase)[/dim]")
+            continue
         try:
             auth = AuthManager(name)
             p = auth.load_profile()
@@ -1201,6 +1235,141 @@ def auth_refresh(
     console.print(f"[green]✓[/green] Session refreshed for profile '{profile_name}'.")
 
 
+def _unlock_passphrase_profile_or_exit(profile: str) -> None:
+    """Ask a passphrase profile's passphrase now; exit when that is impossible or fails."""
+    from notebooklm_tools.cli.passphrase import EXIT_PASSPHRASE_REQUIRED, stdin_is_terminal
+    from notebooklm_tools.services.auth_storage import profile_has_passphrase, unlock_profile
+    from notebooklm_tools.services.errors import ServiceError
+
+    if not profile_has_passphrase(profile):
+        return
+    try:
+        # unlock() first settles an interrupted passphrase change, then asks.
+        unlock_profile(profile)
+    except ServiceError as exc:
+        console.print(f"[red]Error:[/red] {exc.user_message or exc}")
+        raise typer.Exit(1 if stdin_is_terminal() else EXIT_PASSPHRASE_REQUIRED) from exc
+
+
+def _forget_browser_if_passphrase(profile: str) -> None:
+    """Delete the browser login a sign-in just used, for a passphrase profile.
+
+    That folder holds a separate, unencrypted Google session; keeping it would
+    let anyone with the folder bypass the passphrase.
+    """
+    from notebooklm_tools.services.auth_storage import (
+        forget_browser_session,
+        profile_has_passphrase,
+    )
+
+    if not profile_has_passphrase(profile):
+        return
+    try:
+        result = forget_browser_session(profile, force=True)
+    except Exception as exc:
+        console.print(
+            f"[yellow]![/yellow] Could not remove the browser login used to sign in: {exc}\n"
+            f"  Run: nlm login profile forget-browser {profile}"
+        )
+        return
+    if result["removed"]:
+        console.print("  Browser login removed (this profile has a passphrase).")
+
+
+passphrase_app = typer.Typer(
+    help="Optional passphrase for a Protected-mode profile (experimental, CLI only)",
+    no_args_is_help=True,
+)
+auth_app.add_typer(passphrase_app, name="passphrase")
+
+_PASSPHRASE_WARNING = (
+    "A passphrase adds a second secret to Protected mode: the saved login can only be\n"
+    "decrypted with BOTH the key in your OS keystore AND the passphrase.\n"
+    "  - Every nlm command that uses this profile asks for the passphrase once.\n"
+    "  - Without a terminal (cron, scripts) it fails at once (exit code 3).\n"
+    "  - The MCP server cannot use this profile yet.\n"
+    "  - The saved browser login is deleted and automatic browser refresh is off:\n"
+    "    when the session expires, run 'nlm login'.\n"
+    "  - A forgotten passphrase cannot be recovered: delete the profile and log in again."
+)
+
+
+def _require_terminal_for_passphrase() -> None:
+    from notebooklm_tools.cli.passphrase import EXIT_PASSPHRASE_REQUIRED, stdin_is_terminal
+
+    if not stdin_is_terminal():
+        console.print("[red]Error:[/red] Run this command in an interactive terminal.")
+        raise typer.Exit(EXIT_PASSPHRASE_REQUIRED)
+
+
+@passphrase_app.command("set")
+def passphrase_set(
+    profile: str = typer.Option(
+        None, "--profile", "-p", help="Profile (default: the configured default profile)"
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt"),
+) -> None:
+    """Add a passphrase to a profile, or change it.
+
+    A plain (file mode) profile is switched to Protected mode first.
+    """
+    from notebooklm_tools.cli.passphrase import prompt_new_passphrase
+    from notebooklm_tools.services.auth_storage import (
+        profile_has_passphrase,
+        set_profile_passphrase,
+        unlock_profile,
+    )
+    from notebooklm_tools.services.errors import ServiceError, ValidationError
+
+    _require_terminal_for_passphrase()
+    try:
+        if profile_has_passphrase(profile):
+            console.print("[dim]Enter the current passphrase first.[/dim]")
+            unlock_profile(profile)
+        else:
+            console.print(_PASSPHRASE_WARNING, highlight=False)
+            if not yes:
+                typer.confirm("Add a passphrase?", abort=True)
+        new_passphrase = prompt_new_passphrase()
+        with console.status("Re-encrypting the saved login..."):
+            result = set_profile_passphrase(new_passphrase, profile)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+    except (ServiceError, ValidationError) as exc:
+        console.print(f"[red]Error:[/red] {getattr(exc, 'user_message', None) or exc}")
+        raise typer.Exit(1) from exc
+    console.print(f"[green]✓[/green] {result['message']}")
+    for path in result["removed_browser_dirs"]:
+        console.print(f"[green]✓[/green] Removed saved browser login: {path}")
+
+    # Old plain login backups would bypass the passphrase just like the browser login.
+    from notebooklm_tools.cli.protection_flow import offer_plain_backup_cleanup
+    from notebooklm_tools.services.auth_storage import find_plain_backup_files
+
+    offer_plain_backup_cleanup(find_plain_backup_files(result["profile"]))
+
+
+@passphrase_app.command("remove")
+def passphrase_remove(
+    profile: str = typer.Option(
+        None, "--profile", "-p", help="Profile (default: the configured default profile)"
+    ),
+) -> None:
+    """Remove the passphrase. The profile stays in Protected mode, under a new keystore key."""
+    from notebooklm_tools.services.auth_storage import remove_profile_passphrase, unlock_profile
+    from notebooklm_tools.services.errors import ServiceError, ValidationError
+
+    _require_terminal_for_passphrase()
+    try:
+        unlock_profile(profile)
+        result = remove_profile_passphrase(profile)
+    except (ServiceError, ValidationError) as exc:
+        console.print(f"[red]Error:[/red] {getattr(exc, 'user_message', None) or exc}")
+        raise typer.Exit(1) from exc
+    console.print(f"[green]✓[/green] {result['message']}")
+
+
 storage_app = typer.Typer(
     help="Manage credential storage mode (file or protected)",
     no_args_is_help=True,
@@ -1231,6 +1400,11 @@ def storage_status(
         else:
             console.print(f"\n[bold]Profile:[/bold] {status['profile']}")
             console.print(f"[bold]Storage mode:[/bold] [cyan]{status['mode']}[/cyan]")
+            if status.get("passphrase"):
+                console.print(
+                    "  [bold]Passphrase:[/bold] on [dim](change: nlm auth passphrase set, "
+                    "remove: nlm auth passphrase remove)[/dim]"
+                )
             if status["has_ciphertext"]:
                 console.print("  [dim]Ciphertext envelope present (credentials.enc)[/dim]")
             if status["has_legacy"]:
@@ -1630,6 +1804,11 @@ def main(
             format="%(name)s %(levelname)s: %(message)s",
         )
         logging.getLogger("notebooklm_mcp.api").setLevel(logging.DEBUG)
+
+    # Passphrase profiles ask on this terminal; without one they fail fast.
+    from notebooklm_tools.cli.passphrase import install_passphrase_provider
+
+    install_passphrase_provider()
 
     if version:
         from notebooklm_tools.cli.utils import check_for_updates, print_update_available

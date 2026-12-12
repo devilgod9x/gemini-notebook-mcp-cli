@@ -17,6 +17,21 @@ from ._utils import (
 )
 
 
+def _credential_store_hint(exc: Exception) -> str:
+    """Hint for a credential store failure; a passphrase profile is not a locked keystore."""
+    from notebooklm_tools.services.errors import PassphraseError
+
+    if isinstance(exc, PassphraseError):
+        return (
+            "This profile has a passphrase (experimental, CLI only); the MCP server cannot "
+            "unlock it. Switch to a profile without a passphrase, or use the nlm CLI."
+        )
+    return (
+        "OS credential store is locked or unavailable. "
+        "Unlock your OS keystore / run this from your desktop session and retry."
+    )
+
+
 @logged_tool()
 def refresh_auth(profile: str | None = None) -> ResultDict:
     """Reload auth for the requested profile without switching the active account.
@@ -131,13 +146,7 @@ def refresh_auth(profile: str | None = None) -> ResultDict:
             "error": "No cached tokens found. Run 'nlm login' to authenticate.",
         }
     except CredentialStoreError as exc:
-        return error_result(
-            str(exc),
-            hint=(
-                "OS credential store is locked or unavailable. "
-                "Unlock your OS keystore / run this from your desktop session and retry."
-            ),
-        )
+        return error_result(str(exc), hint=_credential_store_hint(exc))
     except Exception as e:
         return error_result(str(e))
 
@@ -254,12 +263,6 @@ def save_auth_tokens(
             "extracted_session_id": bool(session_id),
         }
     except CredentialStoreError as exc:
-        return error_result(
-            str(exc),
-            hint=(
-                "OS credential store is locked or unavailable. "
-                "Unlock your OS keystore / run this from your desktop session and retry."
-            ),
-        )
+        return error_result(str(exc), hint=_credential_store_hint(exc))
     except Exception as e:
         return error_result(str(e))

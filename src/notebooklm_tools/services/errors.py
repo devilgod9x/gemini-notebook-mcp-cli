@@ -91,6 +91,10 @@ _CORE_ERROR_SOURCES = {
     "ClientAuthenticationError": "errors",
     "ArtifactNotReadyError": "errors",
     "CredentialStoreError": "credential_store",
+    "PassphraseError": "credential_store",
+    "PassphraseRequiredError": "credential_store",
+    "WrongPassphraseError": "credential_store",
+    "PassphrasePolicyError": "credential_store",
 }
 
 __all__ = [
@@ -104,8 +108,12 @@ __all__ = [
     "ExportError",
     "NLMError",  # noqa: F822 - provided lazily via PEP 562 __getattr__
     "NotFoundError",
+    "PassphraseError",  # noqa: F822 - provided lazily via PEP 562 __getattr__
+    "PassphrasePolicyError",  # noqa: F822 - provided lazily via PEP 562 __getattr__
+    "PassphraseRequiredError",  # noqa: F822 - provided lazily via PEP 562 __getattr__
     "ServiceError",
     "ValidationError",
+    "WrongPassphraseError",  # noqa: F822 - provided lazily via PEP 562 __getattr__
 ]
 
 
