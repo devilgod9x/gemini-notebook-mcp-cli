@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0+devilgod9x.4] - 2026-12-12
+
+Install docs now pin `v0.19.0-devilgod9x.4`. Reviewed in two rounds by Codex (GPT-6.2-Astra) and Gemini 4 Carbon (PR #9).
+
 ### Added (fork)
 - **Optional passphrase for Protected-mode profiles (experimental, CLI only).** `nlm auth passphrase set` adds or changes it (a plain profile is switched to Protected mode first), `nlm auth passphrase remove` removes it. The profile's `credentials.enc` becomes envelope v2: AES-256-GCM under HKDF-SHA256(keystore key ‖ scrypt(NFKC(passphrase))), scrypt n=2^17 r=8 p=1 with the parameters checked against an allowlist before any derivation, and the whole header (revision, installation, profile, key id, KDF) authenticated. Each `nlm` run asks once on the terminal and keeps only the scrypt output in memory; without a terminal it fails at once (exit code 3). The MCP server cannot use such a profile yet.
 - Adding, changing or removing the passphrase replaces the OS keystore key, and the keystore value (`nlmpp1:<key_id>:…`) pins the requirement outside the replaceable file: a `credentials.enc` from before the last passphrase change copied back is refused, a save never writes an unprotected file over a protected one, and a process still holding the old passphrase cannot write after a change. An interrupted change is finished or rolled back on the next read (`credentials.enc.pending`).

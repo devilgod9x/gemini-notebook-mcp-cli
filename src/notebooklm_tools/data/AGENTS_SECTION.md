@@ -1,5 +1,5 @@
 <!-- nlm-skill-start -->
-<!-- nlm-version: 0.19.0+devilgod9x.3 -->
+<!-- nlm-version: 0.19.0+devilgod9x.4 -->
 ## NLM - Gemini Notebook (formerly Google NotebookLM) CLI Expert
 
 **Triggers:** "nlm", "notebooklm", "Gemini Notebook", "plan usage", "quota", "podcast", "audio overview", "research"
@@ -21,6 +21,7 @@ nlm usage                    # Check rolling + weekly plan usage and reset times
 nlm usage --json             # Machine-readable usage percentages and timestamps
 nlm auth storage status      # Check credential storage mode (file or protected)
 nlm auth storage set protected # Encrypt stored credentials (OS credential store)
+nlm auth passphrase set        # Optional passphrase on top (experimental, CLI only; MCP cannot unlock it)
 ```
 
 ### Critical Rules
@@ -90,7 +91,7 @@ For complete command reference, troubleshooting, and workflows, install the full
 
 ```bash
 # Install via uv (this fork is not on PyPI; install from its git tag)
-uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3"
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4"
 
 # Then install/update skill for your AI tool
 nlm skill install <tool>  # Install (claude-code, agents, opencode, etc)

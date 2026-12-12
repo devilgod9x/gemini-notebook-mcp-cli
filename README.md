@@ -8,7 +8,7 @@
 
 **Programmatic access to Gemini Notebook** — via command-line interface (CLI) or Model Context Protocol (MCP) server.
 
-> 🍴 **This is a fork** of [jacob-bd/gemini-notebook-mcp-cli](https://github.com/jacob-bd/gemini-notebook-mcp-cli) with extra safety changes (confirmation for batch/pipeline Studio runs, optional bearer token for HTTP MCP, browser-login cleanup, Windows storage hardening). It is **not published to PyPI**: the `notebooklm-mcp-cli` package on PyPI is upstream's and does not include these changes. Install from this fork's git tags as shown below. Fork versions look like `0.19.0+devilgod9x.1` (upstream base + fork release number); the tags look like `v0.19.0-devilgod9x.3`.
+> 🍴 **This is a fork** of [jacob-bd/gemini-notebook-mcp-cli](https://github.com/jacob-bd/gemini-notebook-mcp-cli) with extra safety changes (confirmation for batch/pipeline Studio runs, optional bearer token for HTTP MCP, browser-login cleanup, Windows storage hardening, an optional passphrase for Protected mode). It is **not published to PyPI**: the `notebooklm-mcp-cli` package on PyPI is upstream's and does not include these changes. Install from this fork's git tags as shown below. Fork versions look like `0.19.0+devilgod9x.1` (upstream base + fork release number); the tags look like `v0.19.0-devilgod9x.4`.
 
 > 🚨 **New: Protected login storage (recommended)**
 > Your saved Google login can now be encrypted, with its key kept in your computer's keychain instead of a plain file. We highly recommend everyone switch on a personal computer:
@@ -60,7 +60,7 @@ Three commands take you from nothing to a connected AI assistant:
 1. Install (gives you `nlm` and the MCP server):
 
 ```bash
-uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3"
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4"
 ```
 
 2. Sign in to your Google account:
@@ -184,26 +184,26 @@ Install from this fork's git tag (requires `git` on PATH). The package is **not 
 ### Using uv (Recommended)
 
 ```bash
-uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3"
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4"
 ```
 
 ### Using uvx (Run Without Install)
 
 ```bash
-uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3" nlm --help
-uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3" notebooklm-mcp
+uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4" nlm --help
+uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4" notebooklm-mcp
 ```
 
 ### Using pip
 
 ```bash
-pip install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3"
+pip install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4"
 ```
 
 ### Using pipx
 
 ```bash
-pipx install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3"
+pipx install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4"
 ```
 
 **After installation, you get:**
@@ -279,7 +279,7 @@ uv tool uninstall notebooklm-mcp-server
 After removing legacy packages, reinstall to fix symlinks:
 
 ```bash
-uv tool install --force "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3"
+uv tool install --force "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4"
 ```
 
 > **Why `--force`?** When multiple packages provide the same executable, `uv` can leave broken symlinks after uninstalling. The `--force` flag ensures clean symlinks.
@@ -563,8 +563,8 @@ If you don't want to install the package, you can use `uvx` to run on-the-fly:
 
 ```bash
 # Run CLI commands directly
-uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3" nlm setup add cursor
-uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3" nlm login
+uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4" nlm setup add cursor
+uvx --from "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4" nlm login
 ```
 
 For tools that use JSON config, point them to uvx:
@@ -574,7 +574,7 @@ For tools that use JSON config, point them to uvx:
   "mcpServers": {
     "gemini-notebook-mcp": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.3", "notebooklm-mcp"]
+      "args": ["--from", "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4", "notebooklm-mcp"]
     }
   }
 }
