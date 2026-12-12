@@ -299,14 +299,15 @@ def test_ctrl_d_at_the_prompt_never_discards(fake_credential_store, monkeypatch)
     assert (get_profile_dir(PROFILE) / "credentials.enc").exists()
 
 
-def test_wrong_passphrase_allows_discard(fake_credential_store):
+def test_typos_never_discard(fake_credential_store):
     make_profile()
     auth_storage.set_profile_passphrase(PASS1, PROFILE)
     new_process()
-    pp.set_passphrase_provider(lambda profile, attempt: "forgotten it")
-    result = auth_storage.resolve_storage_conflict(PROFILE, "file", discard_inaccessible=True)
-    assert result["mode"] == "file"
-    assert not (get_profile_dir(PROFILE) / "credentials.enc").exists()
+    pp.set_passphrase_provider(lambda profile, attempt: "mistyped it")
+    with pytest.raises(ServiceError):
+        auth_storage.resolve_storage_conflict(PROFILE, "file", discard_inaccessible=True)
+    assert (get_profile_dir(PROFILE) / "credentials.enc").exists()
+    assert auth_storage.profile_has_passphrase(PROFILE)
 
 
 def test_set_passphrase_refuses_plain_residue(fake_credential_store):
@@ -362,3 +363,38 @@ def test_login_without_terminal_exits_before_any_browser(fake_credential_store):
     with pytest.raises(typer.Exit) as info:
         _unlock_passphrase_profile_or_exit(PROFILE)
     assert info.value.exit_code == 3
+
+
+def test_set_passphrase_removes_browser_before_reencrypting(fake_credential_store, monkeypatch):
+    from notebooklm_tools.core.credential_store import CredentialStore
+
+    make_profile()
+    auth_storage.set_storage_mode("protected", PROFILE)
+    browser = browser_dir()
+
+    def boom(self, profile_name, new_passphrase):
+        assert not browser.exists()
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(CredentialStore, "set_passphrase", boom)
+    with pytest.raises(RuntimeError):
+        auth_storage.set_profile_passphrase(PASS1, PROFILE)
+
+
+def test_unlock_fills_the_unlock_cache_even_after_a_cached_read(fake_credential_store):
+    """A warm payload cache must not make unlock() skip the prompt a later save needs."""
+    from notebooklm_tools.core.credential_store import CredentialStore
+
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    calls: list[int] = []
+    pp.set_passphrase_provider(lambda profile, attempt: calls.append(1) or PASS1)
+    store = CredentialStore()
+    store.read_credentials(PROFILE)  # payload cache warm
+    pp.forget_unlocked(PROFILE)  # unlock cache cold
+    assert store.unlock(PROFILE) is True
+    assert calls == [1]
+    pp.set_passphrase_provider(None)  # a save must now need no prompt at all
+    AuthManager(PROFILE).save_profile(
+        cookies=[{"name": "SID", "value": "s2", "domain": ".google.com"}]
+    )

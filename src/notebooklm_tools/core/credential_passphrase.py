@@ -38,6 +38,7 @@ from notebooklm_tools.core.credential_store import (
     CorruptCiphertextError,
     PassphrasePolicyError,
     PassphraseRequiredError,
+    UnsupportedVersionError,
 )
 
 PASSPHRASE_ENVELOPE_VERSION = 2
@@ -56,7 +57,7 @@ MAX_PASSPHRASE_LENGTH = 1024
 MAX_UNLOCK_ATTEMPTS = 3
 HKDF_SALT = b"notebooklm-mcp-cli/credentials.enc/v2"
 V2_ENVELOPE_FIELDS = frozenset({"version", "revision", "key_id", "kdf", "nonce", "ciphertext"})
-_KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_KEY_ID_RE = re.compile(r"[0-9a-f]{16}")
 
 # (profile_name, attempt) -> passphrase, or None when the user cancelled.
 PassphraseProvider = Callable[[str, int], "str | None"]
@@ -118,13 +119,13 @@ def parse_kdf(obj: Any) -> KdfParams:
         salt = base64.b64decode(salt_b64, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise PassphrasePolicyError("Envelope kdf salt is not valid base64") from exc
-    if len(salt) != SALT_BYTES:
-        raise PassphrasePolicyError("Envelope kdf salt has the wrong length")
+    if len(salt) != SALT_BYTES or base64.b64encode(salt).decode("ascii") != salt_b64:
+        raise PassphrasePolicyError("Envelope kdf salt has the wrong length or encoding")
     return KdfParams(salt=salt, n=n, r=r, p=p)
 
 
 def parse_key_id(value: Any) -> str:
-    if not isinstance(value, str) or not _KEY_ID_RE.match(value):
+    if not isinstance(value, str) or not _KEY_ID_RE.fullmatch(value):
         raise PassphrasePolicyError("Envelope key_id is missing or malformed")
     return value
 
@@ -139,9 +140,11 @@ def parse_keystore_value(value: str) -> KeystoreKey:
     """Parse a keystore value: a plain base64 key, or ``nlmpp1:<key_id>:<base64>``."""
     key_id: str | None = None
     key_b64 = value
+    if ":" in value and not value.startswith(KEY_VALUE_PREFIX + ":"):
+        raise UnsupportedVersionError("Unsupported key format in keystore (newer nlm version?)")
     if value.startswith(KEY_VALUE_PREFIX + ":"):
         parts = value.split(":")
-        if len(parts) != 3 or not _KEY_ID_RE.match(parts[1]):
+        if len(parts) != 3 or not _KEY_ID_RE.fullmatch(parts[1]):
             raise CorruptCiphertextError("Invalid passphrase key format in keystore")
         key_id, key_b64 = parts[1], parts[2]
     try:

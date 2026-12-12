@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed (fork)
 - `AuthManager.load_profile` takes the credentials and their revision from the same envelope read.
 - `AuthManager.save_profile` no longer continues to a write when reading the existing encrypted credentials fails for a passphrase reason.
-- `nlm auth storage resolve file --discard-inaccessible` refuses to discard a passphrase profile when the passphrase was not entered.
+- `nlm auth storage resolve file --discard-inaccessible` never discards a passphrase profile because of a passphrase error (typos, Ctrl-D, no terminal); a forgotten passphrase means `nlm login profile delete`.
 
 ## [0.19.0+devilgod9x.3] - 2026-12-12
 

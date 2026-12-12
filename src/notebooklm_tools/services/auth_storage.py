@@ -364,8 +364,6 @@ def resolve_storage_conflict(
         CredentialStore,
         CredentialStoreError,
         PassphraseError,
-        PassphrasePolicyError,
-        WrongPassphraseError,
         get_profile_lock,
     )
 
@@ -490,15 +488,14 @@ def resolve_storage_conflict(
                     except ServiceError:
                         raise
                     except PassphraseError as exc:
-                        # Only a wrong passphrase or a policy mismatch authorizes the
-                        # discard (forgotten-passphrase recovery). Not entering it
-                        # (cancel, Ctrl-D, no terminal) is not proof it is lost.
-                        if not isinstance(exc, (WrongPassphraseError, PassphrasePolicyError)):
-                            raise ServiceError(
-                                f"Cannot discard credentials for profile '{profile_name}': it is "
-                                f"protected by a passphrase that was not entered ({exc}). Run this "
-                                "command in a terminal and try the passphrase first."
-                            ) from exc
+                        # Never discard on a passphrase error: typos, Ctrl-D or a missing
+                        # terminal are not proof the passphrase is lost.
+                        raise ServiceError(
+                            f"Cannot discard credentials for profile '{profile_name}': it is "
+                            f"protected by a passphrase ({exc}). A mistyped passphrase is not "
+                            "proof it is lost. If you forgot it, delete the profile with "
+                            f"'nlm login profile delete {profile_name}' and log in again."
+                        ) from exc
                     except (BackendUnavailableError, BackendTimeoutError) as exc:
                         raise ServiceError(
                             f"Cannot discard credentials for profile '{profile_name}': OS credential backend is locked, unavailable, or timed out ({exc}). "
@@ -1211,27 +1208,22 @@ def set_profile_passphrase(passphrase: str, profile_name: str | None = None) -> 
     if status["mode"] == "file":
         set_storage_mode("protected", resolved)
 
+    # Remove the browser login first: if the re-encryption is interrupted and later
+    # finished by recovery, no signed-in browser session is left behind.
+    forgotten = forget_browser_session(resolved, force=False)
+    if forgotten["skipped_in_use"]:
+        raise ServiceError(
+            "A browser opened the saved browser login meanwhile "
+            f"({', '.join(forgotten['skipped_in_use'])}). Close it and try again."
+        )
+    removed = forgotten["removed"]
+
     try:
         CredentialStore().set_passphrase(resolved, passphrase)
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
     except CredentialStoreError as exc:
         raise ServiceError(f"Could not set the passphrase for profile '{resolved}': {exc}") from exc
-
-    try:
-        forgotten = forget_browser_session(resolved, force=False)
-    except ServiceError as exc:
-        raise ServiceError(
-            f"The passphrase was set, but the saved browser login could not be removed: "
-            f"{exc.user_message}. Run 'nlm login profile forget-browser {resolved}'."
-        ) from exc
-    if forgotten["skipped_in_use"]:
-        raise ServiceError(
-            "The passphrase was set, but a browser opened the saved browser login meanwhile "
-            f"({', '.join(forgotten['skipped_in_use'])}). Close it and run "
-            f"'nlm login profile forget-browser {resolved}'."
-        )
-    removed = forgotten["removed"]
 
     action = "changed" if had_passphrase else "added"
     return PassphraseResult(

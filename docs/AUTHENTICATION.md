@@ -505,9 +505,9 @@ nlm auth storage status               # shows "Passphrase: on"
   that profile. Automatic headless refresh and `nlm auth refresh` are therefore off:
   when the session expires, run `nlm login`.
 - **A forgotten passphrase cannot be recovered.** Delete the profile
-  (`nlm login profile delete <name>`) and log in again; or
-  `nlm auth storage resolve file --discard-inaccessible --profile <name>` after a wrong
-  passphrase.
+  (`nlm login profile delete <name>`) and log in again; the new login has no passphrase
+  until you add one. `nlm auth storage resolve --discard-inaccessible` never discards a
+  passphrase profile (a mistyped passphrase is not proof that it is lost).
 - **Rollback protection:** adding, changing or removing the passphrase replaces the key in
   the OS keystore, and the new keystore value records that the profile needs a passphrase.
   A `credentials.enc` from before the last passphrase change (or from before the

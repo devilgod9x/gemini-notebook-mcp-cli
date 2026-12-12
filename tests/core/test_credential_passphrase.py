@@ -477,3 +477,51 @@ def test_startup_reconcile_finishes_an_interrupted_rekey(fake_credential_store, 
     assert envelope()["version"] == 2
     assert not (get_profile_dir(PROFILE) / PENDING_ENVELOPE_NAME).exists()
     assert not (get_storage_dir() / "operations" / f"{PROFILE}.json").exists()
+
+
+def test_marker_left_without_pending_is_cleared(fake_credential_store):
+    store = protected_with_passphrase()
+    store._write_operation_marker(PROFILE, operation="rekey", phase="key_committed")
+    new_process()
+    pp.set_passphrase_provider(Asker(PASS1))
+    assert store.read_credentials(PROFILE) == PAYLOAD
+    assert not (get_storage_dir() / "operations" / f"{PROFILE}.json").exists()
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda e: e.__setitem__("nonce", base64.b64encode(b"abc").decode()),
+        lambda e: e.__setitem__("nonce", "not base64 !!"),
+        lambda e: e.__setitem__("ciphertext", base64.b64encode(b"short").decode()),
+        lambda e: e.__setitem__("ciphertext", 12345),
+    ],
+)
+def test_malformed_v2_fields_are_corrupt_not_wrong_passphrase(fake_credential_store, mutate):
+    store = protected_with_passphrase()
+    env = envelope()
+    mutate(env)
+    write_envelope(env)
+    new_process()
+    asker = Asker(PASS1)
+    pp.set_passphrase_provider(asker)
+    with pytest.raises(CorruptCiphertextError):
+        store.read_credentials(PROFILE)
+    assert asker.calls == 1  # no futile re-prompts
+
+
+def test_pending_v2_counts_as_passphrase_protected(fake_credential_store, monkeypatch):
+    store = CredentialStore()
+    store.write_credentials(PROFILE, PAYLOAD)
+    _crash_after_key_write(store, monkeypatch)
+    assert envelope()["version"] == 1  # live file not replaced yet
+    assert is_passphrase_protected(PROFILE)
+
+
+def test_unknown_keystore_format_is_unsupported():
+    from notebooklm_tools.core.credential_store import UnsupportedVersionError
+
+    with pytest.raises(UnsupportedVersionError):
+        pp.parse_keystore_value("nlmpp2:0123456789abcdef:" + base64.b64encode(b"k" * 32).decode())
+    with pytest.raises(PassphrasePolicyError):
+        pp.parse_key_id("0123456789abcdef\n")
