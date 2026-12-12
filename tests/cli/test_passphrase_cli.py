@@ -263,3 +263,102 @@ def test_cli_profile_list_and_status_do_not_decrypt(fake_credential_store, monke
     status = runner.invoke(app, ["auth", "storage", "status", "--profile", PROFILE])
     assert status.exit_code == 0, status.output
     assert "Passphrase:" in status.output
+
+
+def test_file_marker_never_turns_a_passphrase_profile_into_plain_files(fake_credential_store):
+    from notebooklm_tools.core.credential_store import PassphrasePolicyError
+    from notebooklm_tools.utils.config import set_auth_storage_mode
+
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    marker = get_profile_dir(PROFILE) / "storage-mode.json"
+    marker.unlink()  # a missing marker still means protected
+    assert auth_storage.get_storage_status(PROFILE)["mode"] == "protected"
+
+    set_auth_storage_mode(PROFILE, "file")  # an explicit (wrong) marker is refused
+    pp.set_passphrase_provider(lambda profile, attempt: PASS1)
+    with pytest.raises(PassphrasePolicyError):
+        AuthManager(PROFILE).save_profile(cookies=COOKIES)
+    assert not (get_profile_dir(PROFILE) / "cookies.json").exists()
+
+
+def test_ctrl_d_at_the_prompt_never_discards(fake_credential_store, monkeypatch):
+    import notebooklm_tools.cli.passphrase as cli_pp
+
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    new_process()
+
+    def eof(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr(cli_pp.getpass, "getpass", eof)
+    pp.set_passphrase_provider(cli_pp._ask)
+    with pytest.raises(ServiceError):
+        auth_storage.resolve_storage_conflict(PROFILE, "file", discard_inaccessible=True)
+    assert (get_profile_dir(PROFILE) / "credentials.enc").exists()
+
+
+def test_wrong_passphrase_allows_discard(fake_credential_store):
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    new_process()
+    pp.set_passphrase_provider(lambda profile, attempt: "forgotten it")
+    result = auth_storage.resolve_storage_conflict(PROFILE, "file", discard_inaccessible=True)
+    assert result["mode"] == "file"
+    assert not (get_profile_dir(PROFILE) / "credentials.enc").exists()
+
+
+def test_set_passphrase_refuses_plain_residue(fake_credential_store):
+    make_profile()
+    auth_storage.set_storage_mode("protected", PROFILE)
+    (get_profile_dir(PROFILE) / "cookies.json").write_text(json.dumps(COOKIES), "utf-8")
+    with pytest.raises(ServiceError):
+        auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    assert not auth_storage.profile_has_passphrase(PROFILE)
+
+
+def test_prompt_never_holds_the_profile_lock(fake_credential_store):
+    import time
+
+    from filelock import FileLock, Timeout
+
+    from notebooklm_tools.core.auth import AuthTokens, save_tokens_to_cache
+
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    new_process()
+    lock_path = get_storage_dir() / "locks" / f"{PROFILE}.lock"
+    seen: list[bool] = []
+
+    def provider(profile, attempt):
+        other = FileLock(str(lock_path), timeout=0.2)  # another "process"
+        try:
+            other.acquire()
+            other.release()
+            seen.append(True)
+        except Timeout:
+            seen.append(False)
+        return PASS1
+
+    pp.set_passphrase_provider(provider)
+    tokens = AuthTokens(
+        cookies={"SID": "new"}, csrf_token="c", session_id="s", extracted_at=time.time()
+    )
+    save_tokens_to_cache(tokens, silent=True, profile_name=PROFILE)
+    new_process()
+    auth_storage.set_storage_mode("file", PROFILE)
+    assert seen == [True, True]
+
+
+def test_login_without_terminal_exits_before_any_browser(fake_credential_store):
+    import typer
+
+    from notebooklm_tools.cli.main import _unlock_passphrase_profile_or_exit
+
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    new_process()
+    with pytest.raises(typer.Exit) as info:
+        _unlock_passphrase_profile_or_exit(PROFILE)
+    assert info.value.exit_code == 3

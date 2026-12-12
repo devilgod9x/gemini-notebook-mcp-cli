@@ -510,8 +510,12 @@ nlm auth storage status               # shows "Passphrase: on"
   passphrase.
 - **Rollback protection:** adding, changing or removing the passphrase replaces the key in
   the OS keystore, and the new keystore value records that the profile needs a passphrase.
-  An older `credentials.enc` copied back from a backup is refused, and a save never
-  falls back to an unprotected file. Older nlm versions cannot read such a profile.
+  A `credentials.enc` from before the last passphrase change (or from before the
+  passphrase was added) is refused, and a save never falls back to an unprotected file.
+  Ordinary saves keep the same key, so an older copy written under the *current*
+  passphrase still opens (with its older cookies). A process that already holds the
+  credentials in memory keeps using them until it restarts. Older nlm versions cannot read
+  such a profile.
 - **Details:** scrypt (n=2^17, r=8, p=1, about 128 MiB and 0.5 s per unlock), HKDF-SHA256
   over the keystore key and the scrypt output, AES-256-GCM with the whole header
   authenticated. The passphrase is NFKC-normalized, never stored, and only the scrypt

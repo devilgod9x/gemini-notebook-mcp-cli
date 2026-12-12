@@ -1159,13 +1159,22 @@ class CredentialStore:
         }
 
     def _write_envelope_file(
-        self, profile_dir: Path, target: Path, envelope: dict[str, Any]
+        self,
+        profile_dir: Path,
+        target: Path,
+        envelope: dict[str, Any],
+        strict_sync: bool = False,
     ) -> None:
         """Atomically write an envelope to target (temp file, fsync, replace, fsync dir)."""
         profile_dir.mkdir(parents=True, exist_ok=True)
         tmp_file = profile_dir / f"credentials.enc.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+        content = json.dumps(envelope, indent=2) + "\n"
+        if len(content.encode("utf-8")) > MAX_ENVELOPE_SIZE:
+            # Readers refuse anything larger, so never write (or rotate a key for) it.
+            raise OversizedCiphertextError(
+                f"Ciphertext envelope would exceed the 1 MiB limit ({len(content)} bytes)"
+            )
         try:
-            content = json.dumps(envelope, indent=2) + "\n"
             with open(tmp_file, "w", encoding="utf-8") as f:
                 f.write(content)
                 f.flush()
@@ -1175,15 +1184,20 @@ class CredentialStore:
                 os.chmod(tmp_file, 0o600)
 
             os.replace(tmp_file, target)
-            self._fsync_dir(profile_dir)
+            self._fsync_dir(profile_dir, strict=strict_sync)
         finally:
             if tmp_file.exists():
                 with contextlib.suppress(OSError):
                     tmp_file.unlink()
 
     @staticmethod
-    def _fsync_dir(directory: Path) -> None:
-        # fsync parent directory where supported
+    def _fsync_dir(directory: Path, strict: bool = False) -> None:
+        """fsync a directory where supported.
+
+        strict (POSIX only) makes a failure fatal: used before a key rotation, where
+        losing the staged directory entry would leave nothing the new key can open.
+        Windows cannot open directories for fsync; NTFS journals the rename.
+        """
         try:
             dir_flags = os.O_RDONLY
             if hasattr(os, "O_DIRECTORY"):
@@ -1194,7 +1208,8 @@ class CredentialStore:
             finally:
                 os.close(dir_fd)
         except OSError:
-            pass
+            if strict and os.name == "posix":
+                raise
 
     def _check_canonical_root(self, identity: InstallationIdentity) -> None:
         current_root = str(self._storage_dir.resolve())
@@ -1399,7 +1414,7 @@ class CredentialStore:
                 envelope = self._build_envelope(
                     profile_name, payload, identity, new_raw, passphrase_parts
                 )
-                self._write_envelope_file(profile_dir, pending, envelope)
+                self._write_envelope_file(profile_dir, pending, envelope, strict_sync=True)
 
                 # From here on only the pending envelope matches the keystore.
                 self._worker.set_password(self._service_name, account_id, new_value)
@@ -1426,52 +1441,85 @@ class CredentialStore:
                 f"Timed out acquiring lock for profile '{profile_name}' after {LOCK_TIMEOUT_SECONDS}s"
             ) from exc
 
+    def recover_pending_rekey(self, profile_name: str) -> None:
+        """Finish or roll back an interrupted passphrase change (used by startup reconcile)."""
+        self._validate_profile(profile_name)
+        identity = get_installation_identity(self._storage_dir, worker=self._worker)
+        enc_path = self._get_profile_dir(profile_name) / "credentials.enc"
+        with self._get_profile_lock(profile_name):
+            self._recover_pending_rekey(profile_name, enc_path, identity)
+
+    def _envelope_matches_key(
+        self, profile_name: str, envelope: dict[str, Any] | None, key: Any, identity: Any
+    ) -> bool:
+        """True when envelope was written under this keystore key (never asks a passphrase)."""
+        if envelope is None or key is None:
+            return False
+        version = envelope.get("version")
+        if version == PASSPHRASE_ENVELOPE_VERSION:
+            return key.requires_passphrase and envelope.get("key_id") == key.key_id
+        if version == CURRENT_ENVELOPE_VERSION and not key.requires_passphrase:
+            try:
+                self._decrypt_envelope(profile_name, envelope, key, identity)
+                return True
+            except CredentialStoreError:
+                return False
+        return False
+
     def _recover_pending_rekey(
         self, profile_name: str, enc_path: Path, identity: InstallationIdentity
     ) -> None:
         """Finish or roll back an interrupted set_passphrase (call under the profile lock).
 
-        Keeps the pending envelope when it matches the key now in the keystore,
-        otherwise deletes it. A keystore error propagates and leaves the pending
-        file alone: it may be the only copy the current key can open.
+        The live file is kept when it already matches the key now in the keystore;
+        otherwise the pending envelope is kept when it matches. A keystore or read
+        error propagates and leaves both files alone: either may be the only copy
+        the current key can open.
         """
         from notebooklm_tools.core import credential_passphrase as pp
 
         pending = enc_path.with_name(PENDING_ENVELOPE_NAME)
         if not os.path.lexists(pending):
             return
-        promote = False
-        if not pending.is_symlink():
+        if pending.is_symlink():
+            pending.unlink()
+        else:
             account_id = f"{identity.installation_id}:{profile_name}"
             value = self._worker.get_password(self._service_name, account_id)
-            try:
-                envelope = self._load_envelope(pending)
-                key = pp.parse_keystore_value(value) if value is not None else None
-            except CredentialStoreError:
-                envelope, key = None, None
-            if envelope is not None and key is not None:
-                if envelope.get("version") == PASSPHRASE_ENVELOPE_VERSION:
-                    promote = key.requires_passphrase and envelope.get("key_id") == key.key_id
-                elif (
-                    envelope.get("version") == CURRENT_ENVELOPE_VERSION
-                    and not key.requires_passphrase
-                ):
-                    try:
-                        self._decrypt_envelope(profile_name, envelope, key, identity)
-                        promote = True
-                    except CredentialStoreError:
-                        promote = False
-        if promote:
-            os.replace(pending, enc_path)
-            self._fsync_dir(enc_path.parent)
-        else:
-            with contextlib.suppress(OSError):
+            key = pp.parse_keystore_value(value) if value is not None else None
+            pending_env = self._load_envelope_for_recovery(pending)
+            live_env = self._load_envelope_for_recovery(enc_path)
+            if self._envelope_matches_key(profile_name, live_env, key, identity):
                 pending.unlink()
+            elif self._envelope_matches_key(profile_name, pending_env, key, identity):
+                os.replace(pending, enc_path)
+                self._fsync_dir(enc_path.parent)
+            elif pending_env is None:
+                pending.unlink()  # unreadable JSON cannot be anyone's only copy
+            else:
+                # Neither file matches the keystore: keep both for manual recovery.
+                raise CredentialStoreError(
+                    f"Interrupted passphrase change for profile '{profile_name}': neither "
+                    f"credentials.enc nor {PENDING_ENVELOPE_NAME} matches the OS keystore key."
+                )
         marker = self._read_operation_marker(profile_name)
         if marker and marker.get("operation") == "rekey":
             self._clear_operation_marker(profile_name)
         clear_credential_cache()
         pp.forget_unlocked(profile_name)
+
+    def _load_envelope_for_recovery(self, path: Path) -> dict[str, Any] | None:
+        """Envelope JSON, None if missing or not valid JSON; I/O errors propagate."""
+        if not path.exists():
+            return None
+        raw = path.read_bytes()  # OSError propagates: a transient error is not corruption
+        if len(raw) > MAX_ENVELOPE_SIZE:
+            return None
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
 
     def delete_credentials(self, profile_name: str) -> None:
         """Delete credentials and encryption key for a protected profile."""

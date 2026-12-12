@@ -508,6 +508,7 @@ def login_callback(
     from notebooklm_tools.services.errors import (
         AccountMismatchError,
         ClientAuthenticationError,
+        CredentialStoreError,
         NLMError,
     )
     from notebooklm_tools.utils.auth_browser import extract_cookies_via_browser, select_auth_backend
@@ -522,6 +523,11 @@ def login_callback(
         profile = get_config().auth.default_profile
 
     auth = AuthManager(profile)
+
+    # A passphrase profile is unlocked before any browser opens: a wrong or missing
+    # passphrase must not leave a fresh signed-in browser folder behind.
+    if not check:
+        _unlock_passphrase_profile_or_exit(profile)
 
     # Show which profile is being authenticated
     if not check and ctx.invoked_subcommand is None:
@@ -945,12 +951,19 @@ def login_callback(
             raise typer.Exit(1) from e
     except NLMError as e:
         _close_login_chrome()
+        _forget_browser_if_passphrase(profile)
         console.print(f"\n[red]Error:[/red] {e.message}")
         if e.hint:
             console.print(f"\n[dim]Hint: {e.hint}[/dim]")
         raise typer.Exit(1) from e
+    except CredentialStoreError as e:
+        _close_login_chrome()
+        _forget_browser_if_passphrase(profile)
+        console.print(f"\n[red]Error:[/red] {e}")
+        raise typer.Exit(1) from e
     except KeyboardInterrupt:
         _close_login_chrome()
+        _forget_browser_if_passphrase(profile)
         console.print("\n[yellow]Login cancelled.[/yellow]")
         raise typer.Exit(130) from None
 
@@ -1208,6 +1221,26 @@ def auth_refresh(
         raise typer.Exit(1)
 
     console.print(f"[green]✓[/green] Session refreshed for profile '{profile_name}'.")
+
+
+def _unlock_passphrase_profile_or_exit(profile: str) -> None:
+    """Ask a passphrase profile's passphrase now; exit when that is impossible or fails."""
+    from notebooklm_tools.cli.passphrase import EXIT_PASSPHRASE_REQUIRED, stdin_is_terminal
+    from notebooklm_tools.services.auth_storage import profile_has_passphrase, unlock_profile
+    from notebooklm_tools.services.errors import ServiceError
+
+    if not profile_has_passphrase(profile):
+        return
+    if not stdin_is_terminal():
+        console.print(
+            f"[red]Error:[/red] Profile '{profile}' has a passphrase; run this in a terminal."
+        )
+        raise typer.Exit(EXIT_PASSPHRASE_REQUIRED)
+    try:
+        unlock_profile(profile)
+    except ServiceError as exc:
+        console.print(f"[red]Error:[/red] {exc.user_message or exc}")
+        raise typer.Exit(1) from exc
 
 
 def _forget_browser_if_passphrase(profile: str) -> None:

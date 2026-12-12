@@ -278,6 +278,13 @@ def save_tokens_to_cache(
     default_profile = get_base_default_profile()
     target_profile = profile_name or get_config().auth.default_profile
 
+    # Ask for a passphrase before taking the lock (save_profile would otherwise
+    # prompt while this function holds it).
+    if (get_profile_dir(target_profile, create=False) / "credentials.enc").exists():
+        from notebooklm_tools.core.credential_store import CredentialStore
+
+        CredentialStore().unlock(target_profile)
+
     with get_profile_lock(target_profile):
         disk_mode = get_raw_on_disk_storage_mode(target_profile)
         # File-mode profiles have no encrypted envelope revision. Compare the
@@ -731,9 +738,11 @@ class AuthManager:
         from notebooklm_tools.core.credential_store import (
             CredentialStore,
             PassphraseError,
+            PassphrasePolicyError,
             StaleRevisionError,
             get_envelope_revision,
             get_profile_lock,
+            is_passphrase_protected,
         )
         from notebooklm_tools.core.exceptions import AccountMismatchError, AuthenticationError
         from notebooklm_tools.utils.config import safe_mkdir
@@ -780,6 +789,12 @@ class AuthManager:
 
             # Check raw mode strictly UNDER THE LOCK
             mode = get_raw_on_disk_storage_mode(self.profile_name)
+            if mode != "protected" and is_passphrase_protected(self.profile_name):
+                raise PassphrasePolicyError(
+                    f"Profile '{self.profile_name}' has passphrase-protected credentials but its "
+                    "storage-mode marker says 'file'. Refusing to write plain cookies; check "
+                    f"'nlm auth storage status --profile {self.profile_name}'."
+                )
 
             if mode == "protected":
                 # Strip secrets from preserved metadata

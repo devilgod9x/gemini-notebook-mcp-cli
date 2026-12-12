@@ -385,3 +385,95 @@ def test_keystore_value_round_trip():
     assert plain.key_id is None and not plain.requires_passphrase
     with pytest.raises(CorruptCiphertextError):
         pp.parse_keystore_value("nlmpp1:XYZ:" + base64.b64encode(b"k" * 32).decode())
+
+
+def _crash_after_key_write(store, monkeypatch):
+    real_set = store._worker.set_password
+
+    def set_then_crash(service, account, password):
+        real_set(service, account, password)
+        raise RuntimeError("simulated crash after the keystore write")
+
+    with monkeypatch.context() as m:
+        m.setattr(store._worker, "set_password", set_then_crash)
+        with pytest.raises(RuntimeError):
+            store.set_passphrase(PROFILE, PASS1)
+
+
+def test_transient_pending_read_error_keeps_both_files(fake_credential_store, monkeypatch):
+    from pathlib import Path
+
+    store = CredentialStore()
+    store.write_credentials(PROFILE, PAYLOAD)
+    _crash_after_key_write(store, monkeypatch)
+    pending = get_profile_dir(PROFILE) / PENDING_ENVELOPE_NAME
+    real_read = Path.read_bytes
+
+    def flaky(self):
+        if self.name == PENDING_ENVELOPE_NAME:
+            raise OSError("sharing violation")
+        return real_read(self)
+
+    new_process()
+    pp.set_passphrase_provider(Asker(PASS1))
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_bytes", flaky)
+        with pytest.raises(OSError):
+            CredentialStore().read_credentials(PROFILE)
+    assert pending.exists() and enc_path().exists()
+    assert CredentialStore().read_credentials(PROFILE) == PAYLOAD  # recovered afterwards
+    assert not pending.exists()
+
+
+def test_damaged_pending_never_replaces_a_matching_live_file(fake_credential_store):
+    store = protected_with_passphrase()
+    env = envelope()
+    env["ciphertext"] = base64.b64encode(b"garbage" * 4).decode()
+    (get_profile_dir(PROFILE) / PENDING_ENVELOPE_NAME).write_text(json.dumps(env), "utf-8")
+    new_process()
+    pp.set_passphrase_provider(Asker(PASS1))
+    assert store.read_credentials(PROFILE) == PAYLOAD
+    assert not (get_profile_dir(PROFILE) / PENDING_ENVELOPE_NAME).exists()
+
+
+def test_neither_file_matching_keeps_both(fake_credential_store):
+    from notebooklm_tools.core.credential_store import CredentialStoreError
+
+    store = protected_with_passphrase()
+    env = envelope()
+    env["key_id"] = "0123456789abcdef"
+    write_envelope(env)
+    pending = get_profile_dir(PROFILE) / PENDING_ENVELOPE_NAME
+    pending.write_text(json.dumps(env), "utf-8")
+    new_process()
+    with pytest.raises(CredentialStoreError):
+        store.read_credentials(PROFILE)
+    assert pending.exists() and enc_path().exists()
+
+
+def test_oversized_envelope_is_refused_before_the_key_rotates(fake_credential_store, monkeypatch):
+    from notebooklm_tools.core import credential_store as cs
+    from notebooklm_tools.core.credential_store import OversizedCiphertextError
+
+    store = CredentialStore()
+    store.write_credentials(PROFILE, PAYLOAD)
+    old_key = keystore_value(fake_credential_store)
+    size = len(enc_path().read_bytes())
+    monkeypatch.setattr(cs, "MAX_ENVELOPE_SIZE", size + 20)  # v1 fits, v2 header does not
+    with pytest.raises(OversizedCiphertextError):
+        store.set_passphrase(PROFILE, PASS1)
+    assert keystore_value(fake_credential_store) == old_key
+    assert envelope()["version"] == 1
+
+
+def test_startup_reconcile_finishes_an_interrupted_rekey(fake_credential_store, monkeypatch):
+    from notebooklm_tools.core.auth_migration import reconcile_pending_operations
+
+    store = CredentialStore()
+    store.write_credentials(PROFILE, PAYLOAD)
+    _crash_after_key_write(store, monkeypatch)
+    assert (get_storage_dir() / "operations" / f"{PROFILE}.json").exists()
+    reconcile_pending_operations(PROFILE)
+    assert envelope()["version"] == 2
+    assert not (get_profile_dir(PROFILE) / PENDING_ENVELOPE_NAME).exists()
+    assert not (get_storage_dir() / "operations" / f"{PROFILE}.json").exists()

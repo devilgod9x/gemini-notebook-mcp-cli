@@ -26,7 +26,10 @@ def stdin_is_terminal() -> bool:
 def _ask(profile_name: str, attempt: int) -> str | None:
     if attempt > 1:
         _err.print("[yellow]Wrong passphrase, try again.[/yellow]")
-    return getpass.getpass(f"Passphrase for profile '{profile_name}': ")
+    try:
+        return getpass.getpass(f"Passphrase for profile '{profile_name}': ")
+    except EOFError:  # Ctrl-D / closed stdin: a cancel, never a wrong passphrase
+        return None
 
 
 def install_passphrase_provider() -> None:

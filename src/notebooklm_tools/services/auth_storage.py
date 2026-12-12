@@ -363,7 +363,9 @@ def resolve_storage_conflict(
         BackendUnavailableError,
         CredentialStore,
         CredentialStoreError,
-        PassphraseRequiredError,
+        PassphraseError,
+        PassphrasePolicyError,
+        WrongPassphraseError,
         get_profile_lock,
     )
 
@@ -487,21 +489,35 @@ def resolve_storage_conflict(
                             )
                     except ServiceError:
                         raise
-                    except PassphraseRequiredError as exc:
-                        # Not entering the passphrase is not proof it is lost. A wrong
-                        # passphrase (WrongPassphraseError) does allow the discard: that
-                        # is the forgotten-passphrase recovery path.
-                        raise ServiceError(
-                            f"Cannot discard credentials for profile '{profile_name}': it is "
-                            f"protected by a passphrase that was not entered ({exc}). Run this "
-                            "command in a terminal and try the passphrase first."
-                        ) from exc
+                    except PassphraseError as exc:
+                        # Only a wrong passphrase or a policy mismatch authorizes the
+                        # discard (forgotten-passphrase recovery). Not entering it
+                        # (cancel, Ctrl-D, no terminal) is not proof it is lost.
+                        if not isinstance(exc, (WrongPassphraseError, PassphrasePolicyError)):
+                            raise ServiceError(
+                                f"Cannot discard credentials for profile '{profile_name}': it is "
+                                f"protected by a passphrase that was not entered ({exc}). Run this "
+                                "command in a terminal and try the passphrase first."
+                            ) from exc
                     except (BackendUnavailableError, BackendTimeoutError) as exc:
                         raise ServiceError(
                             f"Cannot discard credentials for profile '{profile_name}': OS credential backend is locked, unavailable, or timed out ({exc}). "
                             "Unlock your keystore or run this command from your desktop session."
                         ) from exc
                     except Exception as exc:
+                        from notebooklm_tools.core.credential_store import (
+                            CorruptCiphertextError,
+                            MissingKeyError,
+                            is_passphrase_protected,
+                        )
+
+                        if is_passphrase_protected(profile_name) and not isinstance(
+                            exc, (CorruptCiphertextError, MissingKeyError)
+                        ):
+                            raise ServiceError(
+                                f"Cannot discard credentials for profile '{profile_name}': "
+                                f"its passphrase could not be checked ({exc})."
+                            ) from exc
                         err_str = str(exc).lower()
                         if (
                             "locked" in err_str
@@ -1186,6 +1202,12 @@ def set_profile_passphrase(passphrase: str, profile_name: str | None = None) -> 
 
     status = get_storage_status(resolved)
     had_passphrase = bool(status.get("passphrase"))
+    if status["mode"] == "protected" and (status.get("has_legacy") or status.get("has_conflict")):
+        # A plain cookies.json/auth.json next to the encrypted copy would bypass it.
+        raise ServiceError(
+            f"Profile '{resolved}' still has plain login files next to its encrypted ones. "
+            f"Run 'nlm auth storage resolve protected --profile {resolved}' first."
+        )
     if status["mode"] == "file":
         set_storage_mode("protected", resolved)
 
@@ -1197,12 +1219,19 @@ def set_profile_passphrase(passphrase: str, profile_name: str | None = None) -> 
         raise ServiceError(f"Could not set the passphrase for profile '{resolved}': {exc}") from exc
 
     try:
-        removed = forget_browser_session(resolved, force=False)["removed"]
+        forgotten = forget_browser_session(resolved, force=False)
     except ServiceError as exc:
         raise ServiceError(
             f"The passphrase was set, but the saved browser login could not be removed: "
             f"{exc.user_message}. Run 'nlm login profile forget-browser {resolved}'."
         ) from exc
+    if forgotten["skipped_in_use"]:
+        raise ServiceError(
+            "The passphrase was set, but a browser opened the saved browser login meanwhile "
+            f"({', '.join(forgotten['skipped_in_use'])}). Close it and run "
+            f"'nlm login profile forget-browser {resolved}'."
+        )
+    removed = forgotten["removed"]
 
     action = "changed" if had_passphrase else "added"
     return PassphraseResult(
