@@ -146,6 +146,19 @@ def run_headless_auth(
     infrastructure failure. Automatic RPC recovery keeps the historical
     best-effort ``None`` behavior.
     """
+    from notebooklm_tools.core.credential_store import is_passphrase_protected
+
+    if is_passphrase_protected(profile_name):
+        # Adding a passphrase deletes the saved browser login, and a browser
+        # session kept next to it would bypass the passphrase anyway.
+        if raise_on_error:
+            raise AuthenticationError(
+                message=f"Profile '{profile_name}' has a passphrase, so it has no saved "
+                "browser login to refresh from.",
+                hint="Run 'nlm login' to sign in again.",
+            )
+        return None
+
     preferred_backend = _get_saved_browser_backend(profile_name)
     attempts: list[str] = []
 

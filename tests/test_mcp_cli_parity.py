@@ -19,6 +19,8 @@ MAPPING = {
     "alias set": "alias",
     "audio create": STUDIO,
     "auth refresh": "refresh_auth",
+    "auth passphrase remove": CLI_ONLY,
+    "auth passphrase set": CLI_ONLY,
     "auth storage status": "profile",
     "auth storage set": CLI_ONLY,
     "auth storage harden": CLI_ONLY,

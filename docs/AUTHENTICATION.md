@@ -461,7 +461,7 @@ User-configured scheduler jobs (`launchd`, `cron`, Windows Task Scheduler runnin
 ### Threat Model
 
 - **What it protects against:** Backups, cloud sync folders (Dropbox, iCloud, Google Drive), accidental sharing of repository or storage directories, and other tools or scripts that read files from disk.
-- **What it does NOT protect against:** Other code running as your user account on the same computer (any process running under your user session can request the key from the OS keystore).
+- **What it does NOT protect against:** Other code running as your user account on the same computer (any process running under your user session can request the key from the OS keystore). The optional passphrase (below) narrows this only for a profile that is not in use.
 - **Other credential surfaces:** Protected mode secures `notebooklm-mcp-cli`'s stored credentials. It does not alter browser profiles (`chrome-profiles/`, Firefox SQLite databases), manual `cookies.txt` exports left on disk, `NOTEBOOKLM_COOKIES` environment variables in shell configs, legacy `~/.notebooklm-mcp/auth.json` files, or authenticated debug artifacts (`debug_page.html`).
 
 ### Saved browser logins (`chrome-profiles/`, `firefox-profiles/`)
@@ -476,6 +476,46 @@ Google session in plain form**, and Protected mode does not encrypt it.
   saved credentials. The next `nlm login` starts signed out, and `nlm auth refresh`
   (headless) does not work until you log in again. Add `--force` if a stale lock file makes
   the browser look open.
+
+### Optional passphrase (experimental, CLI only)
+
+A Protected-mode profile can also require a passphrase. Its `credentials.enc` is then
+encrypted with a key derived from **both** the random key in your OS keystore **and** the
+passphrase, so a copy of the file plus the keystore secret is not enough to read it.
+
+```bash
+nlm auth passphrase set               # add (or change) the passphrase of the default profile
+nlm auth passphrase set --profile work
+nlm auth passphrase remove            # back to plain Protected mode (asks the passphrase first)
+nlm auth storage status               # shows "Passphrase: on"
+```
+
+- **What it adds:** protection when an attacker gets the encrypted file **and** the
+  keystore secret, for example from a disk image or backup together with exported DPAPI
+  keys, or on a domain-joined Windows PC where a domain admin can recover the Credential
+  Manager without your Windows password. They then still have to guess the passphrase.
+- **What it does not add:** protection against malware running as your user while you use
+  the profile (it can record the passphrase or read the cookies from memory).
+- **Every `nlm` command that reads the profile asks for the passphrase once.** Without an
+  interactive terminal (cron, pipes, scripts) it fails at once with exit code 3 instead of
+  waiting. The **MCP server cannot use a passphrase profile yet**; it reports an error.
+  Keep a separate profile without a passphrase for unattended jobs.
+- **The saved browser login is deleted** when you add a passphrase (it is a separate,
+  unencrypted Google session that would bypass it), and again after every `nlm login` of
+  that profile. Automatic headless refresh and `nlm auth refresh` are therefore off:
+  when the session expires, run `nlm login`. `nlm auth refresh --http-only` still works.
+- **A forgotten passphrase cannot be recovered.** Delete the profile
+  (`nlm login profile delete <name>`) and log in again; or
+  `nlm auth storage resolve file --discard-inaccessible --profile <name>` after a wrong
+  passphrase.
+- **Rollback protection:** adding, changing or removing the passphrase replaces the key in
+  the OS keystore, and the new keystore value records that the profile needs a passphrase.
+  An older `credentials.enc` copied back from a backup is refused, and a save never
+  falls back to an unprotected file. Older nlm versions cannot read such a profile.
+- **Details:** scrypt (n=2^17, r=8, p=1, about 128 MiB and 0.5 s per unlock), HKDF-SHA256
+  over the keystore key and the scrypt output, AES-256-GCM with the whole header
+  authenticated. The passphrase is NFKC-normalized, never stored, and only the scrypt
+  output is kept in memory for the life of one process.
 
 ### Restricting the folder on Windows (`nlm auth storage harden`)
 

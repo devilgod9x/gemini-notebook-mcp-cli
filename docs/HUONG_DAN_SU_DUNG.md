@@ -151,6 +151,19 @@ Luu y: Protected mode chong lai viec sao chep file/backup, **khong** chong lai
 phan mem doc hai chay cung tai khoan Windows, va khong ma hoa thu muc trinh duyet
 o tren.
 
+**Them mat khau (thu nghiem, chi CLI):** `nlm auth passphrase set` (doi: chay lai
+lenh nay; bo: `nlm auth passphrase remove`). File `credentials.enc` khi do can ca
+khoa trong Credential Manager **va** mat khau moi giai ma duoc. Danh doi:
+- moi lenh `nlm` dung profile nay hoi mat khau mot lan; khong co terminal (cron,
+  script) thi bao loi ngay (exit code 3);
+- MCP server chua dung duoc profile co mat khau;
+- thu muc trinh duyet da luu bi xoa (va xoa lai sau moi `nlm login`), nen khong
+  con tu lam moi phien bang trinh duyet an: het han thi chay `nlm login`;
+- quen mat khau thi khong lay lai duoc: xoa profile roi dang nhap lai.
+
+Dang ke dung khi may tham gia domain cong ty, hoac thu muc nguoi dung duoc
+backup/dong bo len cloud. Chi tiet: [Authentication Guide](AUTHENTICATION.md#optional-passphrase-experimental-cli-only).
+
 **Kiem tra da dang nhap dung chua:**
 
 ```bash
