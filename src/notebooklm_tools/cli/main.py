@@ -607,6 +607,7 @@ def login_callback(
         except (NLMError, ClientAuthenticationError):
             pass
 
+    login_ok = False
     try:
         from notebooklm_tools.utils.cdp import (
             extract_cookies_via_cdp,
@@ -859,6 +860,7 @@ def login_callback(
         if email:
             console.print(f"  Account: {email}")
         console.print(f"  Credentials saved to: {auth.profile_dir}")
+        login_ok = True
         _forget_browser_if_passphrase(profile)
         _announce_protected(choice)
         if not choice.is_new:
@@ -936,6 +938,7 @@ def login_callback(
                 if email:
                     console.print(f"  Account: {email}")
                 console.print(f"  Credentials saved to: {auth.profile_dir}")
+                login_ok = True
                 _forget_browser_if_passphrase(profile)
                 _announce_protected(choice)
                 if not choice.is_new:
@@ -966,6 +969,15 @@ def login_callback(
         _forget_browser_if_passphrase(profile)
         console.print("\n[yellow]Login cancelled.[/yellow]")
         raise typer.Exit(130) from None
+    finally:
+        # Any other way out (typer.Exit in a retry path, an unexpected error) must not
+        # leave a signed-in browser folder next to a passphrase profile either.
+        if not login_ok:
+            from notebooklm_tools.services.auth_storage import profile_has_passphrase
+
+            if profile_has_passphrase(profile):
+                _close_login_chrome()
+                _forget_browser_if_passphrase(profile)
 
 
 @profile_app.command("list")
@@ -1231,16 +1243,12 @@ def _unlock_passphrase_profile_or_exit(profile: str) -> None:
 
     if not profile_has_passphrase(profile):
         return
-    if not stdin_is_terminal():
-        console.print(
-            f"[red]Error:[/red] Profile '{profile}' has a passphrase; run this in a terminal."
-        )
-        raise typer.Exit(EXIT_PASSPHRASE_REQUIRED)
     try:
+        # unlock() first settles an interrupted passphrase change, then asks.
         unlock_profile(profile)
     except ServiceError as exc:
         console.print(f"[red]Error:[/red] {exc.user_message or exc}")
-        raise typer.Exit(1) from exc
+        raise typer.Exit(1 if stdin_is_terminal() else EXIT_PASSPHRASE_REQUIRED) from exc
 
 
 def _forget_browser_if_passphrase(profile: str) -> None:

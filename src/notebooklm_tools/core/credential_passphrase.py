@@ -38,7 +38,6 @@ from notebooklm_tools.core.credential_store import (
     CorruptCiphertextError,
     PassphrasePolicyError,
     PassphraseRequiredError,
-    UnsupportedVersionError,
 )
 
 PASSPHRASE_ENVELOPE_VERSION = 2
@@ -141,7 +140,8 @@ def parse_keystore_value(value: str) -> KeystoreKey:
     key_id: str | None = None
     key_b64 = value
     if ":" in value and not value.startswith(KEY_VALUE_PREFIX + ":"):
-        raise UnsupportedVersionError("Unsupported key format in keystore (newer nlm version?)")
+        # A policy error, never "corrupt": it must not make anything discardable.
+        raise PassphrasePolicyError("Unsupported key format in keystore (newer nlm version?)")
     if value.startswith(KEY_VALUE_PREFIX + ":"):
         parts = value.split(":")
         if len(parts) != 3 or not _KEY_ID_RE.fullmatch(parts[1]):

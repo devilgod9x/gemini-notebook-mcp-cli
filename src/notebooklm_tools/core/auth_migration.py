@@ -58,12 +58,9 @@ def get_raw_on_disk_storage_mode(profile_name: str, storage_dir: Path | None = N
             pass
     # A passphrase envelope only exists after an explicit opt-in: a missing or
     # damaged marker must not turn it into a plain-file profile.
-    from notebooklm_tools.core.credential_store import (
-        PASSPHRASE_ENVELOPE_VERSION,
-        get_envelope_version,
-    )
+    from notebooklm_tools.core.credential_store import is_passphrase_protected
 
-    if get_envelope_version(p_dir / "credentials.enc") == PASSPHRASE_ENVELOPE_VERSION:
+    if is_passphrase_protected(profile_name, storage_dir=p_dir.parent.parent):
         return "protected"
     return "file"
 
@@ -799,7 +796,22 @@ def reconcile_pending_operations(profile_name: str) -> bool:
     if not marker:
         return False
 
-    from notebooklm_tools.core.credential_store import get_profile_lock
+    from notebooklm_tools.core.credential_store import (
+        PassphraseError,
+        get_profile_lock,
+        is_passphrase_protected,
+    )
+
+    # Verifying an interrupted export decrypts the profile: ask for a passphrase
+    # before taking the lock (under the lock the store refuses to prompt).
+    early = read_operation_marker(profile_name)
+    if (
+        early
+        and early.get("operation") == "migrate_to_file"
+        and is_passphrase_protected(profile_name)
+    ):
+        with contextlib.suppress(PassphraseError):
+            CredentialStore().unlock(profile_name)
 
     try:
         with get_profile_lock(profile_name):

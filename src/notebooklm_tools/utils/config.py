@@ -637,6 +637,12 @@ def get_auth_storage_mode(profile_name: str = "default") -> str:
     profile_dir = (get_storage_dir() / "profiles") / profile_name
     marker_path = profile_dir / "storage-mode.json"
     if not marker_path.exists():
+        # A passphrase envelope means an explicit opt-in to protected storage:
+        # a lost marker must not make readers fall back to plain files.
+        from notebooklm_tools.core.credential_store import is_passphrase_protected
+
+        if is_passphrase_protected(profile_name, storage_dir=get_storage_dir()):
+            return "protected"
         return "file"
 
     try:

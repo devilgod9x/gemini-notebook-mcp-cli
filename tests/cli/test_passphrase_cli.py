@@ -398,3 +398,65 @@ def test_unlock_fills_the_unlock_cache_even_after_a_cached_read(fake_credential_
     AuthManager(PROFILE).save_profile(
         cookies=[{"name": "SID", "value": "s2", "domain": ".google.com"}]
     )
+
+
+def test_discard_never_applies_to_passphrase_profiles(fake_credential_store):
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    pp.set_passphrase_provider(lambda profile, attempt: PASS1)  # even when unlockable
+    with pytest.raises(ServiceError):
+        auth_storage.resolve_storage_conflict(PROFILE, "file", discard_inaccessible=True)
+    assert (get_profile_dir(PROFILE) / "credentials.enc").exists()
+
+
+def test_missing_marker_reads_as_protected_everywhere(fake_credential_store):
+    from notebooklm_tools.utils.config import get_auth_storage_mode
+
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    (get_profile_dir(PROFILE) / "storage-mode.json").unlink()
+    assert get_auth_storage_mode(PROFILE) == "protected"
+
+
+def test_remove_restores_the_protected_marker(fake_credential_store):
+    from notebooklm_tools.utils.config import get_auth_storage_mode
+
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    (get_profile_dir(PROFILE) / "storage-mode.json").unlink()
+    pp.set_passphrase_provider(lambda profile, attempt: PASS1)
+    auth_storage.remove_profile_passphrase(PROFILE)
+    assert get_auth_storage_mode(PROFILE) == "protected"
+    AuthManager(PROFILE).save_profile(cookies=COOKIES)
+    assert not (get_profile_dir(PROFILE) / "cookies.json").exists()
+
+
+def test_failed_change_keeps_the_browser_login(fake_credential_store):
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    browser = browser_dir()  # signed in again later
+    new_process()
+    pp.set_passphrase_provider(lambda profile, attempt: "not the passphrase")
+    with pytest.raises(ServiceError):
+        auth_storage.set_profile_passphrase("a new passphrase", PROFILE)
+    assert browser.exists()  # nothing destructive before the current passphrase checks out
+
+
+def test_login_exit_path_still_removes_browser(fake_credential_store, monkeypatch):
+    import typer
+
+    from notebooklm_tools.cli import main as cli_main
+
+    make_profile()
+    auth_storage.set_profile_passphrase(PASS1, PROFILE)
+    pp.set_passphrase_provider(lambda profile, attempt: PASS1)
+    browser = browser_dir()
+
+    def fake_login(*args, **kwargs):
+        raise typer.Exit(1)  # an exit path none of the except clauses handle
+
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.extract_cookies_via_cdp", fake_login)
+    monkeypatch.setattr(cli_main, "_close_login_chrome", lambda: None)
+    result = CliRunner().invoke(app, ["login", "--profile", PROFILE, "--force"])
+    assert result.exit_code != 0
+    assert not browser.exists()

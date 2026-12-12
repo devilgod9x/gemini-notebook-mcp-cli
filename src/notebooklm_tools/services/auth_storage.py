@@ -365,9 +365,23 @@ def resolve_storage_conflict(
         CredentialStoreError,
         PassphraseError,
         get_profile_lock,
+        is_passphrase_protected,
     )
 
     validate_profile_name(profile_name, strict=False)
+
+    if discard_inaccessible and is_passphrase_protected(profile_name):
+        # A passphrase profile is never "inaccessible" by accident: typos, Ctrl-D, a
+        # busy file or a newer format are not proof the passphrase is lost.
+        raise ServiceError(
+            f"Profile '{profile_name}' is protected by a passphrase; it is never discarded "
+            f"this way. If you forgot the passphrase, run 'nlm login profile delete "
+            f"{profile_name}' and log in again."
+        )
+    if not clear_marker and is_passphrase_protected(profile_name):
+        # Ask before any lock is taken below (the store refuses to prompt under it).
+        with contextlib.suppress(PassphraseError):
+            CredentialStore().unlock(profile_name)
 
     if clear_marker:
         with get_profile_lock(profile_name):
@@ -1173,6 +1187,29 @@ def _passphrase_preflight(profile_name: str | None) -> str:
     return resolved
 
 
+def _plain_copies_left(profile_name: str) -> list[str]:
+    """Plain credential copies that would bypass a passphrase (no decryption)."""
+    from notebooklm_tools.core.auth_migration import _get_operations_dir
+
+    left: list[str] = []
+    status = get_storage_status(profile_name)
+    if status.get("has_legacy") or status.get("has_conflict"):
+        left.append(str(get_profile_dir(profile_name, create=False) / "cookies.json"))
+    root_auth = get_storage_dir() / "auth.json"
+    if profile_name == get_config().auth.default_profile and root_auth.exists():
+        left.append(str(root_auth))
+    quarantine = _get_operations_dir() / "quarantine"
+    if quarantine.is_dir():
+        for folder in quarantine.iterdir():
+            if (
+                folder.is_dir()
+                and folder.name.startswith(f"{profile_name}_")
+                and any(p.is_file() for p in folder.iterdir())
+            ):
+                left.append(str(folder))
+    return left
+
+
 def set_profile_passphrase(passphrase: str, profile_name: str | None = None) -> PassphraseResult:
     """Add a passphrase to a profile, or change it.
 
@@ -1180,6 +1217,10 @@ def set_profile_passphrase(passphrase: str, profile_name: str | None = None) -> 
     browser login folders are deleted: they hold a separate, unencrypted Google
     session that would bypass the passphrase. Automatic browser refresh is off
     for passphrase profiles; an expired session needs 'nlm login'.
+
+    Order: everything that can fail without side effects (checks, unlocking the
+    current passphrase, migration, reading the credentials) runs before the
+    browser login is deleted and the key is replaced.
     """
     from notebooklm_tools.core.credential_passphrase import check_new_passphrase
     from notebooklm_tools.core.credential_store import CredentialStore, CredentialStoreError
@@ -1197,19 +1238,35 @@ def set_profile_passphrase(passphrase: str, profile_name: str | None = None) -> 
             "Close that browser and try again: it must be deleted when a passphrase is added."
         )
 
+    store = CredentialStore()
     status = get_storage_status(resolved)
     had_passphrase = bool(status.get("passphrase"))
-    if status["mode"] == "protected" and (status.get("has_legacy") or status.get("has_conflict")):
-        # A plain cookies.json/auth.json next to the encrypted copy would bypass it.
-        raise ServiceError(
-            f"Profile '{resolved}' still has plain login files next to its encrypted ones. "
-            f"Run 'nlm auth storage resolve protected --profile {resolved}' first."
-        )
-    if status["mode"] == "file":
-        set_storage_mode("protected", resolved)
+    try:
+        if status["mode"] == "protected":
+            left = _plain_copies_left(resolved)
+            if left:
+                raise ServiceError(
+                    f"Profile '{resolved}' still has plain login copies ({', '.join(left)}). "
+                    f"Run 'nlm auth storage resolve protected --profile {resolved}' first."
+                )
+        if had_passphrase:
+            store.unlock(resolved)  # the current passphrase, before anything changes
+        if status["mode"] == "file":
+            set_storage_mode("protected", resolved)
+            left = _plain_copies_left(resolved)
+            if left:
+                raise ServiceError(
+                    f"Profile '{resolved}' was switched to Protected mode, but plain login "
+                    f"copies are left ({', '.join(left)}). No passphrase was added; remove "
+                    "them and try again."
+                )
+        if store.read_credentials(resolved) is None:
+            raise ServiceError(f"Profile '{resolved}' has no protected credentials to encrypt.")
+    except CredentialStoreError as exc:
+        raise ServiceError(f"Could not set the passphrase for profile '{resolved}': {exc}") from exc
 
-    # Remove the browser login first: if the re-encryption is interrupted and later
-    # finished by recovery, no signed-in browser session is left behind.
+    # Remove the browser login before re-encrypting: if the change is interrupted
+    # and later finished by recovery, no signed-in browser session is left behind.
     forgotten = forget_browser_session(resolved, force=False)
     if forgotten["skipped_in_use"]:
         raise ServiceError(
@@ -1218,12 +1275,19 @@ def set_profile_passphrase(passphrase: str, profile_name: str | None = None) -> 
         )
     removed = forgotten["removed"]
 
+    set_auth_storage_mode(resolved, "protected")
     try:
-        CredentialStore().set_passphrase(resolved, passphrase)
+        store.set_passphrase(resolved, passphrase)
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
     except CredentialStoreError as exc:
         raise ServiceError(f"Could not set the passphrase for profile '{resolved}': {exc}") from exc
+    except OSError as exc:
+        raise ServiceError(
+            f"The passphrase change for profile '{resolved}' was interrupted ({exc}). Run "
+            f"'nlm auth storage status --profile {resolved}': the next command finishes or "
+            "rolls it back."
+        ) from exc
 
     action = "changed" if had_passphrase else "added"
     return PassphraseResult(
@@ -1241,11 +1305,18 @@ def remove_profile_passphrase(profile_name: str | None = None) -> PassphraseResu
     resolved = _passphrase_preflight(profile_name)
     if not profile_has_passphrase(resolved):
         raise ServiceError(f"Profile '{resolved}' has no passphrase.")
+    # Without the passphrase envelope, only the marker says "protected": write it first.
+    set_auth_storage_mode(resolved, "protected")
     try:
         CredentialStore().set_passphrase(resolved, None)
     except CredentialStoreError as exc:
         raise ServiceError(
             f"Could not remove the passphrase for profile '{resolved}': {exc}"
+        ) from exc
+    except OSError as exc:
+        raise ServiceError(
+            f"Removing the passphrase of profile '{resolved}' was interrupted ({exc}). The "
+            "next command finishes or rolls it back."
         ) from exc
     return PassphraseResult(
         profile=resolved,

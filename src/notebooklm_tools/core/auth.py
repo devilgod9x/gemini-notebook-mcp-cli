@@ -280,7 +280,10 @@ def save_tokens_to_cache(
 
     # Ask for a passphrase before taking the lock (save_profile would otherwise
     # prompt while this function holds it).
-    if (get_profile_dir(target_profile, create=False) / "credentials.enc").exists():
+    target_dir = get_profile_dir(target_profile, create=False)
+    if (target_dir / "credentials.enc").exists() or (
+        target_dir / "credentials.enc.pending"
+    ).exists():
         from notebooklm_tools.core.credential_store import CredentialStore
 
         CredentialStore().unlock(target_profile)
@@ -749,7 +752,9 @@ class AuthManager:
 
         # A passphrase profile asks for its passphrase here, before the profile
         # lock is taken, so a prompt never blocks other processes.
-        if (self.profile_dir / "credentials.enc").exists():
+        if (self.profile_dir / "credentials.enc").exists() or (
+            self.profile_dir / "credentials.enc.pending"
+        ).exists():
             CredentialStore().unlock(self.profile_name)
 
         with get_profile_lock(self.profile_name):

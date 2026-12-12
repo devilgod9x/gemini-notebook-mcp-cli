@@ -318,17 +318,7 @@ def test_short_passphrase_rejected(fake_credential_store):
 def test_crash_after_key_replaced_is_finished_by_next_read(fake_credential_store, monkeypatch):
     store = CredentialStore()
     store.write_credentials(PROFILE, PAYLOAD)
-    real_set = store._worker.set_password
-
-    def set_then_crash(service, account, password):
-        real_set(service, account, password)
-        raise RuntimeError("simulated crash after the keystore write")
-
-    # monkeypatch.context(): undo() would also undo the storage isolation fixtures.
-    with monkeypatch.context() as m:
-        m.setattr(store._worker, "set_password", set_then_crash)
-        with pytest.raises(RuntimeError):
-            store.set_passphrase(PROFILE, PASS1)
+    _crash_after_key_write(store, monkeypatch)
     assert (get_profile_dir(PROFILE) / PENDING_ENVELOPE_NAME).exists()
 
     new_process()
@@ -346,8 +336,10 @@ def test_crash_before_key_replaced_rolls_back(fake_credential_store, monkeypatch
     def crash(service, account, password):
         raise RuntimeError("simulated crash before the keystore write")
 
+    # monkeypatch.context(): undo() would also undo the storage isolation fixtures.
     with monkeypatch.context() as m:
         m.setattr(store._worker, "set_password", crash)
+        m.setattr(CredentialStore, "_recover_pending_rekey", lambda *args: None)
         with pytest.raises(RuntimeError):
             store.set_passphrase(PROFILE, PASS1)
 
@@ -388,6 +380,7 @@ def test_keystore_value_round_trip():
 
 
 def _crash_after_key_write(store, monkeypatch):
+    """A process killed right after the keystore write (no in-process cleanup runs)."""
     real_set = store._worker.set_password
 
     def set_then_crash(service, account, password):
@@ -396,6 +389,7 @@ def _crash_after_key_write(store, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr(store._worker, "set_password", set_then_crash)
+        m.setattr(CredentialStore, "_recover_pending_rekey", lambda *args: None)
         with pytest.raises(RuntimeError):
             store.set_passphrase(PROFILE, PASS1)
 
@@ -426,14 +420,17 @@ def test_transient_pending_read_error_keeps_both_files(fake_credential_store, mo
 
 
 def test_damaged_pending_never_replaces_a_matching_live_file(fake_credential_store):
+    from notebooklm_tools.core.credential_store import CredentialStoreError
+
     store = protected_with_passphrase()
+    good = enc_path().read_text(encoding="utf-8")
     env = envelope()
     env["ciphertext"] = base64.b64encode(b"garbage" * 4).decode()
     (get_profile_dir(PROFILE) / PENDING_ENVELOPE_NAME).write_text(json.dumps(env), "utf-8")
     new_process()
-    pp.set_passphrase_provider(Asker(PASS1))
-    assert store.read_credentials(PROFILE) == PAYLOAD
-    assert not (get_profile_dir(PROFILE) / PENDING_ENVELOPE_NAME).exists()
+    with pytest.raises(CredentialStoreError):  # ambiguous: keep both, decide nothing
+        store.read_credentials(PROFILE)
+    assert enc_path().read_text(encoding="utf-8") == good
 
 
 def test_neither_file_matching_keeps_both(fake_credential_store):
@@ -507,7 +504,7 @@ def test_malformed_v2_fields_are_corrupt_not_wrong_passphrase(fake_credential_st
     pp.set_passphrase_provider(asker)
     with pytest.raises(CorruptCiphertextError):
         store.read_credentials(PROFILE)
-    assert asker.calls == 1  # no futile re-prompts
+    assert asker.calls == 0  # corruption is reported before any prompt
 
 
 def test_pending_v2_counts_as_passphrase_protected(fake_credential_store, monkeypatch):
@@ -518,10 +515,53 @@ def test_pending_v2_counts_as_passphrase_protected(fake_credential_store, monkey
     assert is_passphrase_protected(PROFILE)
 
 
-def test_unknown_keystore_format_is_unsupported():
-    from notebooklm_tools.core.credential_store import UnsupportedVersionError
-
-    with pytest.raises(UnsupportedVersionError):
+def test_unknown_keystore_format_is_a_policy_error():
+    with pytest.raises(PassphrasePolicyError):
         pp.parse_keystore_value("nlmpp2:0123456789abcdef:" + base64.b64encode(b"k" * 32).decode())
     with pytest.raises(PassphrasePolicyError):
         pp.parse_key_id("0123456789abcdef\n")
+
+
+def test_failed_keystore_write_cleans_up_at_once(fake_credential_store, monkeypatch):
+    store = CredentialStore()
+    store.write_credentials(PROFILE, PAYLOAD)
+
+    def refuse(service, account, password):
+        raise RuntimeError("keychain prompt denied")
+
+    with monkeypatch.context() as m:
+        m.setattr(store._worker, "set_password", refuse)
+        with pytest.raises(RuntimeError):
+            store.set_passphrase(PROFILE, PASS1)
+    assert not (get_profile_dir(PROFILE) / PENDING_ENVELOPE_NAME).exists()
+    assert not (get_storage_dir() / "operations" / f"{PROFILE}.json").exists()
+    assert not is_passphrase_protected(PROFILE)
+    assert envelope()["version"] == 1
+
+
+def test_valid_pending_is_kept_when_both_claim_the_key(fake_credential_store):
+    from notebooklm_tools.core.credential_store import CredentialStoreError
+
+    store = protected_with_passphrase()
+    good = enc_path().read_text(encoding="utf-8")
+    env = envelope()
+    env["ciphertext"] = base64.b64encode(b"x" * 40).decode()  # live damaged, same key_id
+    write_envelope(env)
+    pending = get_profile_dir(PROFILE) / PENDING_ENVELOPE_NAME
+    pending.write_text(good, encoding="utf-8")
+    new_process()
+    with pytest.raises(CredentialStoreError):
+        store.read_credentials(PROFILE)
+    assert pending.read_text(encoding="utf-8") == good  # the intact copy survives
+
+
+def test_prompt_under_a_held_lock_fails_instead_of_blocking(fake_credential_store):
+    from notebooklm_tools.core.credential_store import get_profile_lock
+
+    store = protected_with_passphrase()
+    new_process()
+    asker = Asker(PASS1)
+    pp.set_passphrase_provider(asker)
+    with get_profile_lock(PROFILE), pytest.raises(PassphraseRequiredError):
+        store.write_credentials(PROFILE, PAYLOAD)
+    assert asker.calls == 0
