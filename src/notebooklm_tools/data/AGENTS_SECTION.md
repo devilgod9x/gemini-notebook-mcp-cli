@@ -1,5 +1,5 @@
 <!-- nlm-skill-start -->
-<!-- nlm-version: 0.19.0+devilgod9x.4 -->
+<!-- nlm-version: 0.19.2+devilgod9x.1 -->
 ## NLM - Gemini Notebook (formerly Google NotebookLM) CLI Expert
 
 **Triggers:** "nlm", "notebooklm", "Gemini Notebook", "plan usage", "quota", "podcast", "audio overview", "research"
@@ -91,7 +91,7 @@ For complete command reference, troubleshooting, and workflows, install the full
 
 ```bash
 # Install via uv (this fork is not on PyPI; install from its git tag)
-uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4"
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.2-devilgod9x.1"
 
 # Then install/update skill for your AI tool
 nlm skill install <tool>  # Install (claude-code, agents, opencode, etc)

@@ -7,10 +7,10 @@ Complete command reference for the `nlm` command-line interface.
 ```bash
 # This fork is not on PyPI (the PyPI package is upstream's); install from its git tag.
 # Using uv (recommended)
-uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4"
+uv tool install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.2-devilgod9x.1"
 
 # Using pip
-pip install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.0-devilgod9x.4"
+pip install "git+https://github.com/devilgod9x/gemini-notebook-mcp-cli@v0.19.2-devilgod9x.1"
 ```
 
 ## Authentication
@@ -207,10 +207,10 @@ nlm download report <notebook> --id <artifact-id> --output report.md
 nlm download mind-map <notebook> --id <artifact-id> --output mindmap.json
 nlm download slide-deck <notebook> --id <artifact-id> --output slides.pdf
 nlm download slide-deck <notebook> --id <artifact-id> --format png --output slides_png
-nlm download slide-deck <notebook> --id <artifact-id> --format png --pages 1,3-5 --output slides_png
+nlm download slide-deck <notebook> --id <artifact-id> --format jpg --pages 1,3-5 --output slides_jpg
 nlm download infographic <notebook> --id <artifact-id> --output infographic.png
 nlm download comic <notebook> --id <artifact-id> --output comic.pdf
-nlm download comic <notebook> --id <artifact-id> --format png --output comic_pages
+nlm download comic <notebook> --id <artifact-id> --format jpg --output comic_pages
 nlm download comic <notebook> --id <artifact-id> --format png --pages 2 --output page2.png
 nlm download site <notebook> --id <artifact-id> --output app.html
 nlm download data-table <notebook> --id <artifact-id> --output data.csv
